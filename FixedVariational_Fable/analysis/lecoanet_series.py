@@ -75,6 +75,16 @@ def main():
     res = {}
     for lab, dr, dirs in runs:
         rows = []
+        if len(dirs) == 1 and os.path.exists(os.path.join(dirs[0], 'lec.hst')):      # Athena++ run (athena_lec.py)
+            import athena_lec as al
+            th, Sh = al.history(dirs[0]); done = {}
+            for T in (2, 4, 6, 8):
+                if th[-1] >= T-1e-9 and glob.glob(os.path.join(dirs[0], 'lec.block0.out2.%05d.vtk' % (4*T))):
+                    tt, L2, Sv = al.l2(dirs[0], dr, T); Sr = ref_data(dr, T)[0]; done[T] = (L2, Sv)
+                    print('%-10s t=%.0f  S %.6f  S_ref %.6f  (%+.2f%%)  L2 cell-average %.3e' % (lab, tt, Sv, Sr, 100*(Sv-Sr)/Sr, L2), flush=True)
+            rows = [(float(a), float(b), None, None) for a, b in zip(th, Sh) if all(abs(a-T) > 1e-3 for T in done)]
+            rows += [(float(T), done[T][1], done[T][0], None) for T in done]; rows.sort()
+            res[lab] = dict(drho=dr, rows=rows, dirs=dirs, code='athena'); continue
         for t, f in series(dirs):
             z, c = ours(f); S = float(np.sum(z[:, 6]*sdye(c))); L2 = None
             if abs(t-round(t)) < 1e-6 and int(round(t)) in (2, 4, 6, 8):
@@ -126,16 +136,17 @@ def plot(res, out):
             if v['drho'] != dr:
                 continue
             r = np.array([(q[0], q[1]) for q in v['rows']]); ls = ours_ls[k % 4]; k += 1
-            ax[0, j].plot(r[:, 0], r[:, 1], ls, color='m', lw=2.2, label=lab+' (this work)')
+            ath = v.get('code') == 'athena'; col = 'c' if ath else 'm'; tag = ' (Athena++, run here)' if ath else ' (this work)'
+            ax[0, j].plot(r[:, 0], r[:, 1], ls, color=col, lw=2.2, label=lab+tag)
             if dr == 1:                                   # their Fig. 11 lower panel: S - S_D4096 along the curve
                 m = r[:, 0] <= rp[-1, 0]
-                ax[1, j].plot(r[m, 0], r[m, 1]-np.interp(r[m, 0], rp[:, 0], rp[:, 1]), ls, color='m', lw=2.2)
+                ax[1, j].plot(r[m, 0], r[m, 1]-np.interp(r[m, 0], rp[:, 0], rp[:, 1]), ls, color=col, lw=2.2)
             sn = [(q[0], q[1]-ref_data(dr, int(round(q[0])))[0]) for q in v['rows'] if q[2] is not None]
             if sn:
-                sn = np.array(sn); ax[1, j].plot(sn[:, 0], sn[:, 1], 'o', color='m', ms=7, mfc='none', mew=1.5)
+                sn = np.array(sn); ax[1, j].plot(sn[:, 0], sn[:, 1], 'o', color=col, ms=7, mfc='none', mew=1.5)
             l = [(q[0], q[2]) for q in v['rows'] if q[2] is not None]
             if l:
-                l = np.array(l); ax[2, j].semilogy(l[:, 0], l[:, 1], 'o'+ls, color='m', lw=2.2, ms=7, label=lab+' (this work)')
+                l = np.array(l); ax[2, j].semilogy(l[:, 0], l[:, 1], 'o'+ls, color=col, lw=2.2, ms=7, label=lab+tag)
         ax[0, j].set_title(r'Re$=10^5$, $\Delta\rho/\rho_0=%d$' % dr)
         ax[0, j].set_ylabel(r'$S$'); ax[1, j].set_ylabel(r'$S-S_{\rm %s}$' % refname)
         ax[2, j].set_ylabel(r'$L_2$ of error (vs %s)' % refname); ax[2, j].set_xlabel(r'$t$')

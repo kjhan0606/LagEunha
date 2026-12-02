@@ -1,0 +1,65 @@
+<comment>
+problem   = Kelvin-Helmholtz, Lecoanet et al. (2016) test (Athena++ kh.cpp iprob=4), Re=1e5
+configure = --prob=kh --nscalars=1 --flux=hllc -omp
+settings  = third-order characteristic reconstruction (xorder=3c) and HLLC as in the paper's Athena runs
+
+<job>
+problem_id = lec
+
+<output1>
+file_type  = hst
+dt         = 0.05
+
+<output2>
+file_type  = vtk
+variable   = prim
+dt         = 0.25
+
+<output3>
+file_type  = rst
+dt         = 2.0
+
+<time>
+cfl_number = 0.4
+nlim       = -1
+tlim       = 10.0
+integrator = vl2
+xorder     = 3c
+ncycle_out = 2000
+correct_ic = true
+
+<mesh>
+nx1        = 256
+x1min      = -0.5
+x1max      = 0.5
+ix1_bc     = periodic
+ox1_bc     = periodic
+nx2        = 512
+x2min      = -1.0
+x2max      = 1.0
+ix2_bc     = periodic
+ox2_bc     = periodic
+nx3        = 1
+x3min      = -0.5
+x3max      = 0.5
+ix3_bc     = periodic
+ox3_bc     = periodic
+num_threads = 1
+
+<meshblock>
+nx1        = 64
+nx2        = 64
+nx3        = 1
+
+<hydro>
+gamma           = 1.6666666666666667
+
+<problem>
+iprob  = 4
+amp    = 0.01
+vflow  = 1.0
+vboost = 0.0
+drho_rho0 = 0.0
+nu_iso    = 2e-5
+nu_scalar_iso = 2e-5
+kappa_iso = 2e-5
