@@ -1,0 +1,20 @@
+# ADOPTED CONFIGURATION of the dynamic variational solver (user decision 2026-11-30: local ticks + metric split, in 1D, 2D and 3D).
+# Since builds p29 / v134 / solver_cd60a these flags ARE the compiled defaults (gfs_var_adopted_defaults in src1d/src/suite.c,
+# src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
+# adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
+# the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
+ADOPTED_1D=p37; ADOPTED_2D=v161; ADOPTED_3D=solver_cd68a
+# 2026-12-02 (user: "채택"): GFS_VAR_HEAT_EXACT=1 in the 2D and 3D defaults tables: the slip heat is defined as the slip work l.y
+# (non-negative sweep terms scaled to it; defects above 1e-6 still fail). 1D computes its slip heat per edge and has no such identity.
+# Previous builds: 2D v159, 3D solver_cd66a.
+# 2026-12-01 (user: "기본값으로 채택"): GFS_VAR_KIN_GEOM=1, geometric metric of the kinematic fit (no impedances; the slip keeps
+# them), in the 1D, 2D and 3D defaults tables. Previous builds: 1D p33, 2D v143, 3D solver_cd63a.
+# the three switches adopted on 2026-11-30 (same names and values in the three codes)
+ADOPTED_NEW="GFS_VAR_METRIC_SPLIT=2 GFS_VAR_BLOCK_KDK=6 GFS_VAR_BLOCK_REGION=3 GFS_VAR_BLOCK_REJECT=1"
+# 1D (suite runner: KEY=VAL ...)
+ADOPTED_1D_FLAGS="GFS_VAR_AV_SYMMETRIC=1 GFS_VAR_AV_BOUND_IMPEDANCE=1 GFS_VAR_FACE_BOUND_HESSIAN=1 GFS_VAR_AV_PAIR_SIGNAL=1 GFS_VAR_AV_IMPEDANCE_SPLIT=1 GFS_VAR_OWNERSHIP_SCALE=1e9 GFS_VAR_AV_FIT=1 GFS_VAR_WEIGHT_PAIR_IMPEDANCE=1 GFS_VAR_WEIGHT_LOCAL=8 GFS_VAR_AV_NATIVE_FLOOR=0 GFS_VAR_BOUND_COUPLED=1 GFS_VAR_NO_CFL_RETRY=1 GFS_VAR_PAIR_BLOCK=1 GFS_VAR_WALL_APPROACH=0 GFS_VAR_KIN_GEOM=1 $ADOPTED_NEW"
+# 2D (run2d.py: --set KEY=VAL ...)
+ADOPTED_2D_KV="GFS_VAR_AV_SYMMETRIC=1 GFS_VAR_FACE_BOUND_HESSIAN=1 GFS_VAR_AV_BOUND_IMPEDANCE=1 GFS_VAR_CONTACT_DISCRETE=1 GFS_VAR_AV_PAIR_SIGNAL=1 GFS_VAR_AV_IMPEDANCE_SPLIT=1 GFS_VAR_AV_FIT=1 GFS_VAR_AV_NATIVE_FLOOR=0 GFS_VAR_AV_STRAIN_SWITCH=0 GFS_VAR_VOLUME_MATCH=2 GFS_VAR_WEIGHT_PAIR_IMPEDANCE=1 GFS_VAR_OWNERSHIP_SCALE=1e9 GFS_VAR_WEIGHT_LOCAL=8 GFS_VAR_NO_CFL_RETRY=1 GFS_VAR_BOUND_COUPLED=1 GFS_VAR_PAIR_BLOCK=1 GFS_VAR_WALL_APPROACH=0 GFS_VAR_KIN_GEOM=1 GFS_VAR_HEAT_EXACT=1 $ADOPTED_NEW"
+ADOPTED_2D_SET=$(for kv in $ADOPTED_2D_KV; do printf -- '--set %s ' $kv; done)
+# 3D (local3d_run.sh / LAGFORCE_run3d.sbatch: KEY=VAL ...)
+ADOPTED_3D_FLAGS="GFS_VAR_AV_FIT=1 GFS_VAR_AV_IMPEDANCE_SPLIT=1 GFS_VAR_AV_NATIVE_FLOOR=0 GFS_VAR_AV_PAIR_SIGNAL=1 GFS_VAR_AV_STRAIN_SWITCH=0 GFS_VAR_BOUND_COUPLED=1 GFS_VAR_OWNERSHIP_SCALE=1e9 GFS_VAR_PAIR_BLOCK=1 GFS_VAR_VOLUME_MATCH=2 GFS_VAR_WALL_APPROACH=0 GFS_VAR_WEIGHT_LOCAL=8 GFS_VAR_WEIGHT_PAIR_IMPEDANCE=1 LAG3D_SUPPORT_SAME_DT=1 GFS_VAR_KIN_GEOM=1 GFS_VAR_HEAT_EXACT=1 $ADOPTED_NEW"

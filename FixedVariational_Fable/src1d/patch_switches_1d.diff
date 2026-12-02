@@ -1,0 +1,162 @@
+--- fraction.inc.orig	2026-11-23 23:06:49.031893000 +0900
++++ fraction.inc	2026-11-25 20:06:20.620896000 +0900
+@@ -111,6 +111,12 @@
+         double correction=(x/d-.5)*(s[j].v[0]-s[i].v[0])+
+                           .5*(x*c[i].gradv[0][0]+(x-d)*c[j].gradv[0][0]);
+         kinetic[i]=2*d*correction;
++        /* GFS_VAR_FIXED_WEIGHT=1 (1D form of the 2D shared_graph switch): the pressure load q
++         * and the kinetic trace are both removed, so W rate, traction and dissipation are zero. */
++        {static int fixed_weight=-1;
++         if(fixed_weight<0){const char*e=getenv("GFS_VAR_FIXED_WEIGHT");fixed_weight=e&&!strcmp(e,"1");
++          if(fixed_weight)fprintf(stderr,"[var1d] GFS_VAR_FIXED_WEIGHT=1: weight loads removed\n");}
++         if(fixed_weight){q=0;kinetic[i]=0;}}
+         free_rate[i]=q+kinetic[i];inverse[i]=1/K;factor[i]=coeff;left_z[i]=zi;right_z[i]=zj;
+     }
+     for(int i=0;i<n-1;){
+--- original_wall.inc.orig	2026-11-21 18:48:28.440209000 +0900
++++ original_wall.inc	2026-11-25 20:06:31.812731000 +0900
+@@ -82,6 +82,43 @@
+  double Zi=rhoi*(hypot(ci,bi)+bi),Zj=rhoj*(hypot(cj,bj)+bj);
+  return delta*(Zi/(Zi+Zj))*Zj;
+ }
++static double vp_cyl_pair_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
++ int i,const GfsFvNativeFace*f,const double z[2],double contact,double ci,double cj){
++ if(!(contact>0))return 0;
++ const double (*a)[3]=w->velocity_gradient[i];
++ double image_gradient[3][3]={{0}},vi[3]={s[i].v[0],s[i].v[1],0},vj[3]={0},jump[3]={0};
++ const double (*b)[3]=image_gradient;
++ const GfsVarPressureState*sj;
++ int j=f->j;
++ if(j<0){
++  sj=s+i;vp_cyl_reflect(f->normal,vi,vj);
++  double mirror[2][2];
++  for(int k=0;k<2;k++)for(int l=0;l<2;l++)mirror[k][l]=(k==l)-2*f->normal[k]*f->normal[l];
++  for(int d=0;d<2;d++)for(int e=0;e<2;e++)for(int k=0;k<2;k++)for(int l=0;l<2;l++)
++   image_gradient[d][e]+=mirror[d][k]*a[k][l]*mirror[l][e];
++ }else{
++  sj=vp_cyl_state(w,s,j);
++  for(int d=0;d<2;d++)vj[d]=vp_sign(f->mirror,d)*sj->v[d];
++  if(j<w->c.n){
++   if(!f->mirror)b=w->velocity_gradient[j];
++   else for(int d=0;d<2;d++)for(int e=0;e<2;e++)
++    image_gradient[d][e]=vp_sign(f->mirror,d)*vp_sign(f->mirror,e)*w->velocity_gradient[j][d][e];
++  }
++ }
++ for(int d=0;d<2;d++){
++  jump[d]=vj[d]-vi[d];
++  for(int e=0;e<2;e++)jump[d]+=b[d][e]*(z[e]-f->r[e])-a[d][e]*z[e];
++ }
++ /* GFS_VAR_AV_SYMMETRIC=1 (same law as 2D/3D): acoustic dissipation on an opening face,
++  * rarefaction impedance, limited by the reconstructed opening jump. */
++ double opening=0,reconstructed=0;
++ for(int d=0;d<2;d++){opening+=(vj[d]-vi[d])*f->normal[d];reconstructed+=jump[d]*f->normal[d];}
++ if(opening<=0)return 0;
++ double delta=fmin(opening,fmax(0.,reconstructed));
++ double zi=s[i].m/s[i].V*ci,zj=sj->m/sj->V*cj;
++ return delta*zi*zj/(zi+zj);
++}
++static int vp_av_symmetric(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_AV_SYMMETRIC");v=e&&!strcmp(e,"1");}return v;}
+ static int vp_cylinder_rhs(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
+  GfsVarPressureRate*r,GfsVarPressureAudit*a,double trial_dt){
+  int n=w->c.n;double gamma=w->c.gamma;
+--- face_response.inc.orig	2026-11-23 13:01:17.300607000 +0900
++++ face_response.inc	2026-11-25 20:07:09.469398000 +0900
+@@ -86,9 +86,51 @@
+   c[i].drive-=w->pw[i];
+   for(int d=0;d<2;d++)r[i].force[d]-=w->px[i][d];
+  }
++ /* GFS_VAR_FACE_BOUND_HESSIAN=1: 1D form of the 2D/3D derived bound. Gershgorin row of
++  * M^-1/2 H M^-1/2, H the adiabatic Hessian of sum_k U_k(V_k) at fixed weights.
++  * 1D derivatives (face b=(x_i+x_j)/2+(W_i-W_j)/(2d), z=b-x_i): dV_i/dx_i=sum_faces A z/d,
++  * dV_i/dx_j=A(r-z)/d; an open face b=1.5x_i-.5x_inner adds 1.5 n and -.5 n; a slip wall adds 0.
++  * The geometric term -sum P d2V is (P_i-P_j)(W_i-W_j)/d^3 per face (zero at W_i=W_j). */
++ static int hess=-1;if(hess<0){const char*e=getenv("GFS_VAR_FACE_BOUND_HESSIAN");hess=e&&!strcmp(e,"1");}
++ static int imp=-1;if(imp<0){const char*e=getenv("GFS_VAR_AV_BOUND_IMPEDANCE");imp=e&&!strcmp(e,"1");}
++ enum{HS_MAX=6};
++ double *hs_S=NULL,*hs_self=NULL,*hs_d=NULL;int *hs_l=NULL,*hs_n=NULL;
++ if(hess){
++  hs_S=malloc(n*sizeof(double));hs_self=malloc(n*sizeof(double));hs_d=malloc(n*HS_MAX*sizeof(double));
++  hs_l=malloc(n*HS_MAX*sizeof(int));hs_n=malloc(n*sizeof(int));
++  if(!hs_S||!hs_self||!hs_d||!hs_l||!hs_n){free(hs_S);free(hs_self);free(hs_d);free(hs_l);free(hs_n);free(c);a->failure=44;return 0;}
++  int bad=0;
++  for(int k=0;k<n;k++){
++   const GfsFvGeometry*g=w->mesh.geometry+k;double self=0;int cnt=0,*l=hs_l+k*HS_MAX;double *dv=hs_d+k*HS_MAX;
++   #define HS_ADD(J,VAL) do{int _q=0;while(_q<cnt&&l[_q]!=(J))_q++;if(_q==cnt){if(cnt==HS_MAX){bad=1;break;}l[cnt]=(J);dv[cnt++]=0;}dv[_q]+=(VAL);}while(0)
++   for(int q=0;q<g->faces;q++){
++    const GfsFvNativeFace*f=g->face+q;const double A=f->area,d=f->distance;
++    if(interval_open(w,f)){
++     const int upper=f->normal[0]>0,inner=k+(upper?-1:1);
++     self+=1.5*A*f->normal[0];HS_ADD(inner,-.5*A*f->normal[0]);continue;
++    }
++    if(f->j<0)continue;
++    self+=A*f->centroid[0]/d;
++    if(f->j<n)HS_ADD(f->j,vp_sign(f->mirror,0)*A*(f->r[0]-f->centroid[0])/d);
++   }
++   #undef HS_ADD
++   double S=fabs(self)/sqrt(s[k].m);
++   for(int q=0;q<cnt;q++)S+=fabs(dv[q])/sqrt(s[l[q]].m);
++   hs_self[k]=fabs(self);hs_S[k]=S;hs_n[k]=cnt;
++  }
++  if(bad){free(hs_S);free(hs_self);free(hs_d);free(hs_l);free(hs_n);free(c);a->failure=44;return 0;}
++ }
+  for(int i=0;i<n;i++){
+   const GfsFvGeometry*g=w->mesh.geometry+i;const double rho=s[i].m/s[i].V,cs=sqrt(gamma*s[i].P/rho);
+-  double av_bound=0;
++  double av_bound=0,hs_om2=0;
++  if(hess){
++   hs_om2=gamma*s[i].P/s[i].V*hs_self[i]*hs_S[i]/sqrt(s[i].m);
++   for(int q=0;q<hs_n[i];q++){
++    const int k=hs_l[i*HS_MAX+q];double dki=0;
++    for(int p=0;p<hs_n[k];p++)if(hs_l[k*HS_MAX+p]==i)dki=hs_d[k*HS_MAX+p];
++    hs_om2+=gamma*s[k].P/s[k].V*fabs(dki)*hs_S[k]/sqrt(s[i].m);
++   }
++  }
+   for(int k=0;k<g->faces;k++){
+    const GfsFvNativeFace*f=g->face+k;const int j=f->j;
+    const double A=f->area,d=f->distance,dp=face_dp(g,f,c+i),pface=s[i].P+dp;
+@@ -147,7 +189,7 @@
+    const double comp=fmax(0.,-mu);
+    const double av=vp_cyl_pair_viscosity(w,s,i,f,f->centroid,A,cs,csj);
+    const double heat=.5*av*A*comp;
+-   const double scale=.5*(s[i].V+sj->V)/d;
++   const double scale=imp?fmin(1.,.5*(s[i].V+sj->V)/d):.5*(s[i].V+sj->V)/d;
+    const double deriv=.5*(rho+sj->m/sj->V)*A*fmax(.5*(cs+csj)+4*comp,scale*(.5*(cs+csj)+4*scale*comp));
+    av_bound+=deriv*(1/s[i].m+1/sqrt(s[i].m*sj->m));
+    for(int t=0;t<2;t++){
+@@ -158,11 +200,35 @@
+    r[i].heat+=heat;
+    if(j<0)w->boundary.wall_heat+=heat;
+    if(j>=n)external_av+=heat;
++   if(vp_av_symmetric()&&mu>0){
++    const double qo=vp_cyl_pair_viscosity_open(w,s,i,f,f->centroid,A,cs,csj);
++    for(int t=0;t<2;t++){
++     double force=qo*A*f->normal[t];r[i].force[t]+=force;
++     if(j<0)w->boundary.wall_av_force[t]+=force;
++     if(j>=n)external_av+=force*s[i].v[t];
++    }
++    const double ho=.5*qo*A*mu;r[i].heat+=ho;
++    if(j<0)w->boundary.wall_heat+=ho;
++    if(j>=n)external_av+=ho;
++   }
+    if(j>=0)a->pair_ratio=fmax(a->pair_ratio,fabs(s[i].W-sj->W)/(d*d));
+-   a->dt=fmin(a->dt,w->c.cfl*d/(cs+csj+4*comp+fabs(mu)));
++   if(!hess)a->dt=fmin(a->dt,w->c.cfl*d/(cs+csj+4*comp+fabs(mu)));
++   else{
++    double dv2=0,dpj=0;
++    if(j>=0){
++     for(int t=0;t<2;t++){double q=vp_sign(f->mirror,t)*sj->v[t]-s[i].v[t];dv2+=q*q;}
++     if(j<n&&!f->mirror)for(int t=0;t<2;t++)dpj+=c[j].gradp[t]*(f->centroid[t]-f->r[t]-w->mesh.geometry[j].centroid[t]);
++     hs_om2+=fabs(s[i].P+dp-sj->P-dpj)*A*fabs(s[i].W-sj->W)/(d*d*d)*(1/s[i].m+1/sqrt(s[i].m*sj->m));
++    }else dv2=4*mu*mu;
++    const double hb=.5*(s[i].V+sj->V);
++    a->dt=fmin(a->dt,w->c.cfl*hb/(cs+csj+4*comp));
++    if(dv2>0)a->dt=fmin(a->dt,w->c.cfl*d/sqrt(dv2));
++   }
+   }
++  if(hess&&hs_om2>0)a->dt=fmin(a->dt,2*w->c.cfl/sqrt(hs_om2));
+   if(av_bound>0)a->dt=fmin(a->dt,1/av_bound);
+  }
++ free(hs_S);free(hs_self);free(hs_d);free(hs_l);free(hs_n);
+  double before_wall=w->c.n?r[0].force[0]:0;
+  double weight_heat=0,min_fraction=1,max_fraction=0;
+  if(!material_fraction_response(w,s,c,r,&weight_heat)){free(c);a->failure=47;return 0;}

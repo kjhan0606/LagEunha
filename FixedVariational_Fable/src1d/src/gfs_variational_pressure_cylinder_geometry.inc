@@ -1,0 +1,185 @@
+/* Boundary adapter only: original Voro2D_FindVCPowerStrict and original
+ * stationary-cylinder polygon subtraction, with the existing native stream.
+ * No Riemann operator and no independently moving wall/image generators. */
+#include "gfs_fixed_cylinder_contact.h"
+int gfs_var_pressure_cylinder(GfsVarPressureWorkspace*w,int nt,
+ const GfsVarPressureState*sites,const int*alias,double h){
+ if(!w||nt<=w->c.n||!sites||!alias||!(h>0)||w->c.gravity[0]!=0||w->c.gravity[1]!=0)return 0;
+ for(int j=0;j<nt;j++)if(alias[j]>=w->c.n||!isfinite(sites[j].x[0])||!isfinite(sites[j].x[1])||
+   !(sites[j].m>0)||!(sites[j].V>0)||!(sites[j].P>0))return 0;
+ /* Only prescribed geometry/alias changes invalidate geometry caches.
+  * The owned x/W equality checks remain in vp_geometry and vp_closure.
+  * Boundary pressure and velocity are always recopied and reevaluated. */
+ int changed=!w->cylinder||w->nt!=nt||w->h!=h,weight_changed=changed;
+ if(!changed)for(int j=w->c.n;j<nt;j++){
+  if(alias[j]!=w->alias[j]){changed=1;break;}
+  int a=alias[j];
+  for(int d=0;d<2;d++){
+   double old=a<0?w->sites[j].x[d]:w->sites[j].x[d]-w->sites[a].x[d];
+   double now=a<0?sites[j].x[d]:sites[j].x[d]-sites[a].x[d];
+   if(old!=now)changed=1;
+  }
+  if(a<0&&sites[j].W!=w->sites[j].W)weight_changed=1;
+ }
+ if(w->nt!=nt){w->sites=fv_memory(w->sites,nt*sizeof(*sites));w->alias=fv_memory(w->alias,nt*sizeof(int));}
+ memcpy(w->sites,sites,nt*sizeof(*sites));memcpy(w->alias,alias,nt*sizeof(int));
+ w->nt=nt;w->h=h;w->cylinder=1;
+ if(changed)w->geometry_valid=w->nearest_valid=0;
+ else if(weight_changed)w->geometry_valid=0;
+ return 1;
+}
+void gfs_var_pressure_boundary_audit(const GfsVarPressureWorkspace*w,GfsVarPressureBoundaryAudit*a){if(w&&a)*a=w->boundary;}
+static int vp_cylinder_clip(GfsVarPressureWorkspace*w,int i){
+ GfsFvGeometry*g=w->mesh.geometry+i;
+ double x=w->mesh.cell[i].q[0],y=w->mesh.cell[i].q[1],radius=0;
+ for(int k=0;k<g->faces;k++)radius=fmax(radius,hypot(g->face[k].centroid[0],g->face[k].centroid[1])+.5*g->face[k].area);
+ if(x+radius<2||x-radius>3||y+radius<1.5||y-radius>2.5)return 0;
+ int np=g->faces,ok=0;GfsFvNativeFace*old=malloc(np*sizeof(*old));
+ double*mem=malloc(5*(size_t)np*sizeof(double));int*tag=malloc(np*sizeof(int));
+ if(!old||!mem||!tag)goto done;
+ memcpy(old,g->face,np*sizeof(*old));
+ double*px=mem,*py=px+np,*nx=py+np,*ny=nx+np,*plane=ny+np;
+ double sx[GFS_FIXED_CYLINDER_N],sy[GFS_FIXED_CYLINDER_N];
+ for(int k=0;k<GFS_FIXED_CYLINDER_N;k++){sx[k]=gfs_fixed_cylinder_x[k]-x;sy[k]=gfs_fixed_cylinder_y[k]-y;}
+ for(int k=0;k<np;k++){
+  GfsFvNativeFace*f=old+k;tag[k]=k;
+  px[k]=f->centroid[0]+.5*f->area*f->normal[1];py[k]=f->centroid[1]-.5*f->area*f->normal[0];
+  nx[k]=f->r[0];ny[k]=f->r[1];
+  if(vp_box_face(f)){
+   nx[k]=f->normal[0];ny[k]=f->normal[1];plane[k]=2.5*w->h;
+  }else{
+   int j=f->j;double Wj=j<w->c.n?w->mesh.cell[j].W:(w->nearest_valid?w->sites[j].W:0);
+   plane[k]=.5*(f->distance*f->distance+w->mesh.cell[i].W-Wj);
+  }
+ }
+ GfsSolidSupports2D support={nx,ny,plane};GfsSolidMeasure2D measure;
+ if(!gfs_solid_measure_supports(np,px,py,tag,GFS_FIXED_CYLINDER_N,sx,sy,&measure,&support))goto done;
+ g->faces=g->points=0;GfsSolidIterator2D it={0};GfsSolidSegment2D edge;
+ const double node[3]={-sqrt(.6),0,sqrt(.6)},weight[3]={5./9,8./9,5./9};
+ while(gfs_solid_next_supports(np,px,py,tag,GFS_FIXED_CYLINDER_N,sx,sy,&it,&edge,&support)){
+  double dx=edge.bx-edge.ax,dy=edge.by-edge.ay,A=hypot(dx,dy);
+  if(!(A>0))goto done;GfsFvNativeFace*f=fv_face(g);
+  if(edge.neighbor>=0){GfsFvNativeFace*src=old+edge.neighbor;f->j=src->j;f->mirror=src->mirror;memcpy(f->r,src->r,sizeof(f->r));}
+  else{
+   f->j=edge.neighbor;
+   /* Wall r is used ONLY for the original mirrored-AV CFL/normal. It is
+    * deliberately excluded from the geometric B and J derivatives. */
+   double mx=.5*(edge.ax+edge.bx),my=.5*(edge.ay+edge.by),distance=2*(mx*dy-my*dx)/A;
+   if(!(distance>0))goto done;
+   f->r[0]=distance*dy/A;f->r[1]=-distance*dx/A;
+  }
+  for(int q=0;q<3;q++){
+   double p[3]={.5*((1-node[q])*edge.ax+(1+node[q])*edge.bx),.5*((1-node[q])*edge.ay+(1+node[q])*edge.by),0};
+   fv_point(g,f,p,.5*A*weight[q]);
+  }
+  fv_finish_face(g,f,2);
+ }
+ if(fv_cell_moments(g,2)||fabs(g->V/measure.volume-1)>1e-10)goto done;
+ g->V=measure.volume;g->centroid[0]=measure.cx;g->centroid[1]=measure.cy;ok=1;
+ done:free(old);free(mem);free(tag);return !ok;
+}
+static void vp_cylinder_grid_free(VpCylinderGrid*g){
+ free(g->mesh.cell);free(g->head);free(g->next);free(g->x);
+ for(int t=0;t<g->work_count;t++){
+  NativeWork*w=g->work+t;free(w->p2);free(w->s2);free(w->corner);
+  free(w->parent);free(w->mirror);free(w->rel);free(w->used);
+ }
+ free(g->work);memset(g,0,sizeof(*g));
+}
+/* Positions, bin membership and per-thread geometry scratch are immutable
+ * during the weight Newton solve. Reuse them only at exactly equal x/h. */
+static void vp_cylinder_grid_prepare(GfsVarPressureWorkspace*w,const GfsVarPressureState*s){
+ VpCylinderGrid*g=&w->cylinder_grid;int n=w->c.n,nt=w->nt;
+ if(g->nt!=nt){
+  g->mesh.cell=fv_memory(g->mesh.cell,(size_t)nt*sizeof(*g->mesh.cell));
+  memset(g->mesh.cell,0,(size_t)nt*sizeof(*g->mesh.cell));
+  g->x=fv_memory(g->x,(size_t)nt*sizeof(*g->x));memset(g->x,0,(size_t)nt*sizeof(*g->x));
+  g->next=fv_memory(g->next,nt*sizeof(int));g->nt=nt;g->valid=0;
+ }
+ int same=g->valid&&g->h==w->h;
+ for(int j=0;j<nt&&same;j++){
+  int a=j<n?j:w->alias[j];
+  for(int d=0;d<2;d++){
+   double x=j<n?s[j].x[d]:(a>=0?s[a].x[d]+(w->sites[j].x[d]-w->sites[a].x[d]):w->sites[j].x[d]);
+   if(g->x[j][d]!=x)same=0;
+  }
+ }
+ if(!same){
+  double lo[2]={HUGE_VAL,HUGE_VAL},hi[2]={-HUGE_VAL,-HUGE_VAL};
+  for(int j=0;j<nt;j++){
+   int a=j<n?j:w->alias[j];
+   for(int d=0;d<2;d++){
+    double x=j<n?s[j].x[d]:(a>=0?s[a].x[d]+(w->sites[j].x[d]-w->sites[a].x[d]):w->sites[j].x[d]);
+    g->mesh.cell[j].q[d]=g->x[j][d]=x;lo[d]=fmin(lo[d],x);hi[d]=fmax(hi[d],x);
+   }
+  }
+  int total=1;g->nc[2]=1;g->cw[2]=1;
+  for(int d=0;d<2;d++){
+   g->mesh.lo[d]=lo[d]-8*w->h;g->mesh.L[d]=hi[d]-lo[d]+16*w->h;
+   g->nc[d]=(int)floor(g->mesh.L[d]/(2*w->h));if(g->nc[d]<1)g->nc[d]=1;
+   g->cw[d]=g->mesh.L[d]/g->nc[d];total*=g->nc[d];
+  }
+  if(total!=g->total){g->head=fv_memory(g->head,total*sizeof(int));g->total=total;}
+  for(int k=0;k<total;k++)g->head[k]=-1;
+  for(int j=0;j<nt;j++){
+   int c[2];for(int d=0;d<2;d++)c[d]=(int)floor((g->x[j][d]-g->mesh.lo[d])/g->cw[d]);
+   int at=c[0]+g->nc[0]*c[1];g->next[j]=g->head[at];g->head[at]=j;
+  }
+  g->h=w->h;g->valid=1;
+ }
+ int threads=omp_get_max_threads();
+ if(threads>g->work_count){
+  g->work=fv_memory(g->work,threads*sizeof(*g->work));
+  memset(g->work+g->work_count,0,(threads-g->work_count)*sizeof(*g->work));
+  for(int t=g->work_count;t<threads;t++)g->work[t].corner=fv_memory(NULL,FV_VERTEX_CAP*sizeof(*g->work[t].corner));
+  g->work_count=threads;
+ }
+ g->mesh.n=nt;g->mesh.dim=2;g->mesh.bc[0]=g->mesh.bc[1]=GFS_FV_REFLECT;
+}
+static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,const double*W){
+ int n=w->c.n,nt=w->nt,bad=0,maximum=0;double Wmax=-HUGE_VAL;
+ vp_cylinder_grid_prepare(w,s);VpCylinderGrid*grid=&w->cylinder_grid;
+ GfsFvMesh m=grid->mesh;int*nc=grid->nc,*head=grid->head,*next=grid->next;
+ double*cw=grid->cw;double(*x)[3]=grid->x;
+ for(int j=0;j<nt;j++){
+  int a=j<n?j:w->alias[j];
+  m.cell[j].W=a>=0?W[a]:(w->nearest_valid?w->sites[j].W:0);Wmax=fmax(Wmax,m.cell[j].W);
+ }
+ if(!w->mesh.geometry)w->mesh.geometry=calloc(n,sizeof(*w->mesh.geometry));m.geometry=w->mesh.geometry;
+#pragma omp parallel if(n>1024) reduction(max:bad,maximum)
+ {
+  NativeWork*work=grid->work+omp_get_thread_num();
+#pragma omp for schedule(dynamic,32)
+  for(int i=0;i<n;i++){
+   if(fv_native_cell(&m,i,work,nc,cw,head,next,x,Wmax,&maximum,NULL)){bad=1;continue;}
+   GfsFvGeometry*g=m.geometry+i;double nearest=HUGE_VAL;int at=-1;
+   for(int k=0;k<g->faces;k++){
+    GfsFvNativeFace*f=g->face+k;int j=f->j;
+    if(f->mirror){bad=1;continue;}
+    if(j>=n&&w->alias[j]>=0)f->j=w->alias[j];
+    if(f->distance<nearest){nearest=f->distance;at=k;}
+   }
+   /* On the zero-owned-W nearest build, use the UNCLIPPED native cell.
+    * External W must also be zero for a true nearest-neighbour ceiling. */
+   if(!w->nearest_valid){
+    if(at<0){bad=1;continue;}GfsFvNativeFace*f=g->face+at;
+    if(w->motion_neighbors && !motion_cache_nearest(w,i,g,nearest)){bad=1;continue;}
+    w->cap[i]=w->c.pair_limit*nearest*nearest;w->near[i]=f->j;w->mirror[i]=0;
+    for(int d=0;d<2;d++)w->cx[i][d]=2*w->c.pair_limit*f->r[d];
+   }
+   if(vp_cylinder_clip(w,i)){bad=1;continue;}
+   /* Inspect the actual fluid polygon, not the part hidden inside the solid.
+    * Keep the original bitwise path when the cap has no physical support. */
+   if(vp_box_needed(w,i)){
+    if(fv_native_cell(&m,i,work,nc,cw,head,next,x,Wmax,&maximum,NULL)){bad=1;continue;}
+    for(int k=0;k<g->faces;k++){
+     GfsFvNativeFace*f=g->face+k;int j=f->j;
+     if(f->mirror)bad=1;
+     if(j>=n&&w->alias[j]>=0)f->j=w->alias[j];
+    }
+    if(vp_box_clip(w,i)||vp_cylinder_clip(w,i))bad=1;
+   }
+  }
+ }
+ return bad;
+}

@@ -1,0 +1,7 @@
+#!/bin/bash
+cd /gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1
+C="--set GFS_VAR_NO_CFL_RETRY=1 --set GFS_VAR_BOUND_COUPLED=1"
+VER=v49 MS=8 TAG=_H  EXTRA="$C --set GFS_VAR_AV_NATIVE_FLOOR=0" CORES=31,60-63 runs/chain_N.sh
+VER=v49 MS=8 TAG=_H  EXTRA="$C --set GFS_VAR_AV_NATIVE_FLOOR=0" CORES=31,60-63 runs/chain_M.sh
+VER=v49 MS=8 TAG=_H0 EXTRA="$C --set GFS_VAR_AV_NATIVE_FLOOR=0 --set GFS_VAR_AV_STRAIN_SWITCH=0" CORES=31,60-63 runs/chain_N.sh
+VER=v49 MS=8 TAG=_H0 EXTRA="$C --set GFS_VAR_AV_NATIVE_FLOOR=0 --set GFS_VAR_AV_STRAIN_SWITCH=0" CORES=31,60-63 runs/chain_M.sh

@@ -1,0 +1,143 @@
+#include "common_rate.h"
+#include "kinetic_transpose.inc"
+/* GFS_VAR_BOUND_COUPLED=1: step bound of the coupled (dynamic-weight) system instead of the fixed-weight
+ * Hessian row. With V_dot = C[target + rho] v, rho_f = (D w_kin)_f - t_f the part of the bisector sweep the
+ * weights do not absorb, and the force its transpose, the oscillation operator is m^-1 G^T Gamma G with
+ * G = C T_u + C d(rho)/dv. For the one-sweep closure (w_i = sum_{g in i} K_g d_g t_g / diag_i):
+ *   rho_f = -(1 - phi_f) t_f + [sum_{g in i, g!=f} K_g d_g t_g/diag_i - sum_{g in j, g!=f} K_g d_g t_g/diag_j]/(2 d_f),
+ *   phi_f = K_f (1/diag_i + 1/diag_j)/2,  |dt_g/dv| = L_g = |n/2 - c/d| (offset of the face centroid from the
+ *   pair midpoint over d) for both cells of g; C T_u gives A_f/2 for the neighbour across f.
+ * The same Gershgorin form as the fixed-weight bound is evaluated with these entries; a regular mesh
+ * (L = 0) leaves the acoustic part only. Result om2[i] (rad^2/s^2), used by face_response.inc. */
+static int vp_bound_coupled(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_BOUND_COUPLED");v=e&&!strcmp(e,"1");
+    if(e&&strcmp(e,"0")&&strcmp(e,"1")){fprintf(stderr,"GFS_VAR_BOUND_COUPLED=%s: only 0 and 1 exist (the power-estimate modes 2 and 3 were removed 2026-11-29)\n",e);abort();}}return v;}
+static double *vp_coupled_om2=NULL;static int vp_coupled_n=0;
+static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureState *s,const SharedGraph *g){
+    const int n=g->n,nf=g->nf;
+    if(vp_coupled_n<n){free(vp_coupled_om2);vp_coupled_om2=malloc((size_t)n*sizeof(double));vp_coupled_n=vp_coupled_om2?n:0;if(!vp_coupled_om2)return 0;}
+    int *start=calloc((size_t)n+2,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int));
+    double *K=malloc((size_t)(nf+1)*sizeof(double)),*L=malloc((size_t)(nf+1)*sizeof(double)),*R=calloc((size_t)n,sizeof(double));
+    if(!start||!inc||!K||!L||!R){free(start);free(inc);free(K);free(L);free(R);return 0;}
+    for(int e=0;e<nf;e++){
+        const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;const double d=f->distance;
+        K[e]=f->area*(ed.left_z+ed.right_z)/(4*d*d);
+        double q=0;for(int t=0;t<2;t++){const double u=.5*f->normal[t]-f->centroid[t]/d;q+=u*u;}
+        L[e]=sqrt(q);start[ed.i+2]++;start[ed.j+2]++;
+    }
+    for(int i=0;i<n;i++)start[i+2]+=start[i+1];
+    for(int e=0;e<nf;e++){inc[start[g->edge[e].i+1]++]=e;inc[start[g->edge[e].j+1]++]=e;}
+    for(int i=0;i<n;i++)vp_coupled_om2[i]=0;
+    const double gamma=w->c.gamma;
+    /* Signed coefficient of each t_g in the residual volume rate of cell k (one-sweep closure,
+     * w_i = sum_{g in i} K_g d_g t_g / diag_i with t_g outward from i):
+     *   own face g=(k,o):        -A_g + h_k K_g d_g/diag_k + (A_g/2) K_g/diag_o,   h_k = sum_e A_e/(2 d_e)
+     *   face g' of neighbour o:  -(A_e/(2 d_e)) K_g' d_g'/diag_o                  (e = face between k and o)
+     * The entries for generator k and for each neighbour o are summed as vectors with the acoustic part
+     * A_e n_e/2 (the own-cell compensation is a cancellation, not a sum of magnitudes); generators two
+     * rings away enter by magnitude. */
+    #pragma omp parallel if(n>1024)
+    {
+        int cap=0,*bl=NULL;double *bc=NULL;
+        #pragma omp for schedule(dynamic,256)
+        for(int k=0;k<n;k++){
+            int need=1,cnt=0;
+            for(int a=start[k];a<start[k+1];a++){const SharedEdge ed=g->edge[inc[a]];const int o=ed.i==k?ed.j:ed.i;need+=1+start[o+1]-start[o];}
+            if(need>cap){cap=2*need+64;bl=realloc(bl,(size_t)cap*sizeof(int));bc=realloc(bc,(size_t)cap*sizeof(double));}
+            const double Gk=gamma*s[k].P/s[k].V;double Rk=0,hk=0,self[2]={0,0};
+            #define CQ_EMIT(l,cv) do{bl[cnt]=(l);bc[cnt]=(cv);Rk+=bc[cnt]/sqrt(s[bl[cnt]].m);cnt++;}while(0)
+            for(int a=start[k];a<start[k+1];a++){const SharedEdge ed=g->edge[inc[a]];hk+=ed.f->area/(2*ed.f->distance);}
+            for(int a=start[k];a<start[k+1];a++){
+                const int e=inc[a];const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;
+                const int first=ed.i==k,o=first?ed.j:ed.i;const double A=f->area,d=f->distance;
+                double nout[2],lk[2],nb[2];
+                for(int t=0;t<2;t++){
+                    nout[t]=first?f->normal[t]:-f->normal[t];
+                    const double crel=first?f->centroid[t]:f->centroid[t]-f->r[t];
+                    lk[t]=.5*nout[t]-crel/d;                         /* dt_e/dv_k; dt_e/dv_o = -lk */
+                }
+                const double coef=-A+hk*K[e]*d/g->diag[k]+.5*A*K[e]/g->diag[o];
+                for(int t=0;t<2;t++){self[t]+=.5*A*nout[t]+coef*lk[t];nb[t]=.5*A*nout[t]-coef*lk[t];}
+                for(int b=start[o];b<start[o+1];b++){
+                    const int ge=inc[b];if(ge==e)continue;
+                    const SharedEdge gd=g->edge[ge];const GfsFvNativeFace*gf=gd.f;const int gfirst=gd.i==o,q=gfirst?gd.j:gd.i;
+                    const double coef2=-A/(2*d)*K[ge]*gf->distance/g->diag[o];
+                    double lo[2];
+                    for(int t=0;t<2;t++){
+                        const double no=gfirst?gf->normal[t]:-gf->normal[t],crel=gfirst?gf->centroid[t]:gf->centroid[t]-gf->r[t];
+                        lo[t]=.5*no-crel/gf->distance;nb[t]+=coef2*lo[t];
+                    }
+                    if(q==k){for(int t=0;t<2;t++)self[t]-=coef2*lo[t];}
+                    else CQ_EMIT(q,fabs(coef2)*L[ge]);
+                }
+                CQ_EMIT(o,hypot(nb[0],nb[1]));
+            }
+            CQ_EMIT(k,hypot(self[0],self[1]));
+            #undef CQ_EMIT
+            for(int q=0;q<cnt;q++){
+                const double add=Gk*bc[q]*Rk/sqrt(s[bl[q]].m);
+                #pragma omp atomic
+                vp_coupled_om2[bl[q]]+=add;
+            }
+        }
+        free(bl);free(bc);
+    }
+    free(start);free(inc);free(K);free(L);free(R);
+    return 1;
+}
+static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureState *s,
+                                      FaceShapeCell *c,GfsVarPressureRate *r,double *heat_total,int *active)
+{
+    const int n=w->c.n;
+    SharedGraph graph={0};int ok=0,solves=0;
+    double *deposition=calloc(n,sizeof(double));if(!deposition)return 0;
+    GfsVarPressureAudit audit={0};
+    double started=omp_get_wtime();
+    if(!pressure_network(w,s,c,&graph,&audit,deposition,&solves))goto done;
+    *active=audit.active;w->performance.linear_solves+=solves;w->performance.linear_seconds+=omp_get_wtime()-started;
+    if(vp_bound_coupled()&&!coupled_frequency(w,s,&graph))goto done;
+    if(!vp_no_kinematic())kinetic_trace_transpose(w,c,r,&graph);
+    /* reaction of the local ownership constraint (shared_graph.inc, GFS_VAR_OWNERSHIP_LOCAL): the two
+     * generators of an edge held at the limit are pushed apart with 2 lambda r */
+    for(int k=0;k<graph.nf;k++){
+        if(graph.lam[k]==0)continue;
+        const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const double l=fabs(graph.lam[k]);
+        for(int d=0;d<2;d++){r[e.i].force[d]-=2*l*f->r[d];r[e.j].force[d]+=vp_sign(f->mirror,d)*2*l*f->r[d];}
+    }
+    if(vp_jump_complement())for(int k=0;k<graph.nf;k++){
+        SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const int i=e.i,j=e.j;
+        if(f->mirror)continue;
+        const double z=.5*((graph.rate[i]-graph.rate[j])-(graph.kin[i]-graph.kin[j]))/f->distance;
+        const double q=(1-face_jump_weight(w,i,f,vp_jump_mode(0)))*f->area*(e.left_z+e.right_z)*z;
+        double g0=0,ni=0,nj=0;
+        for(int d=0;d<2;d++){
+            g0+=(f->centroid[d]*s[i].v[d]+(f->r[d]-f->centroid[d])*s[j].v[d])/f->distance;
+            ni+=f->normal[d]*s[i].v[d];nj+=f->normal[d]*s[j].v[d];
+            r[i].force[d]+=q*(f->centroid[d]/f->distance-.5*f->normal[d]);
+            r[j].force[d]+=q*((f->r[d]-f->centroid[d])/f->distance-.5*f->normal[d]);
+        }
+        c[i].cov_work+=.5*q*(g0-ni);c[j].cov_work+=.5*q*(g0-nj);
+    }
+    long double heat=0;
+    for(int i=0;i<n;i++){
+        r[i].fraction_rate=r[i].Wdot=w->kd[i]=graph.rate[i];
+        /* GFS_VAR_CONTACT_NO_PAIR_FORCE=1: DIAGNOSTIC ONLY (energy no longer closes): the ownership
+         * contact still limits the weight rates but exerts no force on the generators. */
+        {static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
+         if(!nopair)for(int d=0;d<2;d++)r[i].force[d]+=c[i].contact_force[d];
+         else for(int d=0;d<2;d++)deposition[i]+=c[i].contact_force[d]*s[i].v[d]; /* the unperformed work is booked as (signed) heat so the power audit closes */}
+        if(pair_ledger)for(int d=0;d<2;d++)pair_ledger[i][8+d]+=c[i].contact_force[d];
+        r[i].heat+=deposition[i];heat+=deposition[i];
+    }
+    *heat_total=heat; ok=1;
+done:
+    free(deposition);shared_free(&graph);
+    return ok;
+}
+/* Rate of the material volume of every cell at the state of the last evaluation: bisector volume rate plus the
+ * fluid flux relative to the bisectors (shared_graph.inc). */
+int gfs_var_material_rate(const GfsVarPressureWorkspace*w,double*out){
+ if(!w||!out||vp_vflux_n<w->c.n)return 0;
+ for(int i=0;i<w->c.n;i++)out[i]=w->bv[i]+vp_vflux[i];
+ if(vp_material_slip()&&vp_slipflux&&vp_slipflux_n>=w->c.n)for(int i=0;i<w->c.n;i++)out[i]+=vp_slipflux[i];
+ return 1;
+}

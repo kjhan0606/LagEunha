@@ -1,0 +1,13 @@
+--- gfs_variational3d.inc.orig	2026-11-23 16:57:30.591014000 +0900
++++ gfs_variational3d.inc	2026-11-25 13:52:10.746702000 +0900
+@@ -145,6 +145,10 @@
+     double fraction=gfs_variational_compression_fraction(a[0][0]+a[1][1]+a[2][2],v3_curl(a),
+                          l[0][0]+l[1][1]+l[2][2],v3_curl(l));
+     double delta=fmin(closing,fmax(fmax(0.,reconstructed),fraction*closing));
++    /* Control experiment (LAG3D_VAR_AV_FULL=1): the pair viscosity acts on the whole closing
++     * speed of the two generators, without the reconstruction and compression-fraction limits. */
++    {static int full=-1;if(full<0){const char*e=getenv("LAG3D_VAR_AV_FULL");full=e&&!strcmp(e,"1");}
++     if(full)delta=closing;}
+     double ci=s->cs[i],cj=s->cs[j],ri=u[i].m/u[i].V,rj=u[j].m/u[j].V,zi=ri*ci,zj=rj*cj;
+     double bi=.25*(s->gamma+1)*delta*zj/(zi+zj),bj=.25*(s->gamma+1)*delta*zi/(zi+zj);
+     double Zi=ri*(hypot(ci,bi)+bi),Zj=rj*(hypot(cj,bj)+bj);

@@ -1,0 +1,17 @@
+--- native_graph.inc.orig	2026-11-23 16:57:30.600880000 +0900
++++ native_graph.inc	2026-11-25 12:35:42.278602000 +0900
+@@ -95,6 +95,14 @@
+   if(!(g->diag[i]>0))return 0;
+   g->mat[g->row[i]]=g->diag[i];g->drive[i]=g->trace[i]+c[i].drive;
+  }
++ /* Fixed-weight variational (LAG3D_VAR_FIXED_WEIGHT=1): the weights are constant labels.
++  * Removing both loads gives rate = kin = 0, so no weight motion, no weight heat and no
++  * ownership contact; the forces assembled before this call are the configuration
++  * derivative of the cell volumes at the stored weights. */
++ {static int fixed_weight=-1;
++  if(fixed_weight<0){const char*e=getenv("LAG3D_VAR_FIXED_WEIGHT");fixed_weight=e&&!strcmp(e,"1");
++   if(fixed_weight)fprintf(stderr,"[var3d] LAG3D_VAR_FIXED_WEIGHT=1: weight loads removed\n");}
++  if(fixed_weight){memset(g->trace,0,(size_t)n*sizeof(*g->trace));memset(g->drive,0,(size_t)n*sizeof(*g->drive));}}
+  return 1;
+ }
+ static void shared_L(const SharedGraph*g,const double*x,double*y){

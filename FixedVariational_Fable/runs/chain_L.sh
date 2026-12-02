@@ -1,0 +1,6 @@
+#!/bin/bash
+cd /gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1
+B="--set GFS_VAR_AV_SYMMETRIC=1 --set GFS_VAR_FACE_BOUND_HESSIAN=1 --set GFS_VAR_AV_BOUND_IMPEDANCE=1 --set GFS_VAR_CONTACT_DISCRETE=1 --set GFS_VAR_AV_PAIR_SIGNAL=1 --set GFS_VAR_AV_IMPEDANCE_SPLIT=1 --set GFS_VAR_AV_NATIVE_FLOOR=1 --set GFS_VAR_AV_STRAIN_SWITCH=2 --set GFS_VAR_AV_FIT=1 --set GFS_VAR_VOLUME_MATCH=2 --set GFS_VAR_WEIGHT_PAIR_IMPEDANCE=1 --set GFS_VAR_OWNERSHIP_SCALE=1e9 --set GFS_VAR_WEIGHT_LOCAL=1"
+V=build2d/v43
+python3 src2d/run2d.py --env src2d/env/gresho.json --ic runs/gresho2d_v13_NABS2/khout.002402.dat --tstop 0.6 --params runs/gresho2d_v13_NABS2/params.dat --exe $V/native.exe --lib $V/libpressure_variational.so --nice 10 --out runs/gresho2d_v43_local_t03 --cores $CORES $B > runs/local-gresho2d_v43_local_t03.out 2>&1
+python3 src2d/run2d.py --env src2d/env/sedov2d.json --ic /gpfs/kjhan/LagForce/Git_publish_native20pi_contact_20261104_v1/Research/MaterialVolume_20261105/material_pressure_acceleration_20261107_v1/common_sedov_glass_refinement_20261109_v1/n128_seed42/run128/khout.000001.dat --tstop 0.1 --exe $V/native.exe --lib $V/libpressure_variational.so --nice 10 --out runs/sedov2d_v43_local --cores $CORES $B > runs/local-sedov2d_v43_local.out 2>&1

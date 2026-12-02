@@ -1,0 +1,134 @@
+#include "/gpfs/kjhan/LagForce/Git_publish_native20pi_contact_20261104_v1/Exam/gfs_material_diffusion.h"
+#include "/gpfs/kjhan/LagForce/Git_publish_native20pi_contact_20261104_v1/Exam/gfs_material_dye_fct.h"
+/* Reuse the existing centroid-based physical scalar flux and conservative
+ * bounded dye exchange. Momentum viscosity is the existing variational
+ * LS-gradient/transpose stress, so it is NOT applied a second time here.
+ * Q_i changes entropy through the full constrained derivative U_K r_i.
+ * The same Kdot then enters the original Vdot/Wdot solve and pressure work. */
+/* Native clipping can retain a vanishing edge in only one cell trace.
+ * Build one conservative exchange from the union of those traces. Missing
+ * counterparts are permitted ONLY within the native geometry's existing
+ * closure roundoff budget, 4096 eps times each affected perimeter. No face
+ * is discarded, and no pressure/volume geometry tolerance is changed. */
+static int vp_re_reverse_face(const GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
+ int i,const GfsFvNativeFace*f){
+ int j=f->j,image[2];
+ for(int d=0;d<2;d++)image[d]=(int)lrint((f->r[d]-(s[j].x[d]-s[i].x[d]))/w->c.L[d]);
+ const GfsFvGeometry*g=w->mesh.geometry+j;
+ for(int k=0;k<g->faces;k++){
+  const GfsFvNativeFace*b=g->face+k;if(b->j!=i||b->mirror)continue;
+  int same=1;
+  for(int d=0;d<2;d++)if((int)lrint((b->r[d]-(s[i].x[d]-s[j].x[d]))/w->c.L[d])!=-image[d])same=0;
+  if(same)return 1;
+ }
+ return 0;
+}
+static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
+ GfsVarPressureRate*r,GfsVarPressureAudit*a,const double*lambda,const unsigned*period){
+ if(!(w->re_diff>0))return 1;
+ int n=w->c.n,ne=0,nf=0,ok=0,one_sided=0;double nu=w->re_diff;
+ for(int i=0;i<n;i++)ne+=w->mesh.geometry[i].faces;
+ double *mem=calloc((size_t)n*21,sizeof(double)),*mass=malloc((size_t)n*sizeof(double));
+ GfsMaterialDiffFace*faces=malloc((size_t)ne*sizeof(*faces));
+ GfsMaterialDiffFlux*flux=malloc((size_t)ne*sizeof(*flux));int*pair=malloc((size_t)2*ne*sizeof(int));
+ if(!mem||!mass||!faces||!flux||!pair)goto done;
+ for(int i=0;i<n;i++){
+  double*b=mem+21*i;mass[i]=s[i].m;b[0]=s[i].v[0];b[1]=s[i].v[1];b[2]=s[i].P*s[i].V/s[i].m;b[3]=w->dye[i];
+  if(!isfinite(b[3])||b[3]<-256*DBL_EPSILON||b[3]>1+256*DBL_EPSILON)goto done;
+  GfsFvGeometry*g=w->mesh.geometry+i;
+  for(int k=0;k<g->faces;k++){
+   GfsFvNativeFace*f=g->face+k;int j=f->j;if(j<0||j>=n||j==i||f->mirror)goto done;
+   double x=f->r[0]+w->mesh.geometry[j].centroid[0]-g->centroid[0];
+   double y=f->r[1]+w->mesh.geometry[j].centroid[1]-g->centroid[1];
+   double d=hypot(x,y),weight=f->area/(d*d*d);
+   if(!(d>0)||!isfinite(weight))goto done;
+   b[4]+=weight*x*x;b[5]+=weight*x*y;b[6]+=weight*y*y;b[17]+=f->area;
+  }
+  double det=b[4]*b[6]-b[5]*b[5],xx=b[6]/det,xy=-b[5]/det,yy=b[4]/det;
+  if(!(det>64*DBL_EPSILON*b[4]*b[6]))goto done;
+  b[4]=xx;b[5]=xy;b[6]=yy;
+ }
+ for(int i=0;i<n;i++){
+  GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;
+  for(int k=0;k<g->faces;k++){
+   GfsFvNativeFace*f=g->face+k;int j=f->j;double*c=mem+21*j;
+   double x=f->r[0]+w->mesh.geometry[j].centroid[0]-g->centroid[0];
+   double y=f->r[1]+w->mesh.geometry[j].centroid[1]-g->centroid[1],d=hypot(x,y),weight=f->area/(d*d*d);
+   double ax=weight*(b[4]*x+b[5]*y),ay=weight*(b[5]*x+b[6]*y);
+   b[15]+=2*fabs(ax);b[16]+=2*fabs(ay);
+   for(int q=0;q<4;q++){b[7+2*q]+=ax*(c[q]-b[q]);b[8+2*q]+=ay*(c[q]-b[q]);}
+  }
+ }
+ for(int i=0;i<n;i++){
+  GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;
+  for(int k=0;k<g->faces;k++){
+   GfsFvNativeFace*f=g->face+k;int j=f->j;
+   int reverse=vp_re_reverse_face(w,s,i,f);if(i>=j&&reverse)continue;
+   if(!reverse){one_sided++;b[20]+=f->area;mem[21*j+20]+=f->area;}
+   if(nf>=ne)goto done;GfsMaterialDiffFace*v=faces+nf;double*c=mem+21*j;
+   memset(v,0,sizeof(*v));pair[2*nf]=i;pair[2*nf+1]=j;nf++;
+   v->area=f->area;v->rho[0]=s[i].m/s[i].V;v->rho[1]=s[j].m/s[j].V;
+   for(int d=0;d<2;d++){
+    v->n[d]=f->normal[d];v->d[d]=f->r[d]+w->mesh.geometry[j].centroid[d]-g->centroid[d];
+    v->ci[d]=f->centroid[d]-g->centroid[d];v->cj[d]=v->ci[d]-v->d[d];
+   }
+   v->nu=0;v->chi=v->diff=nu;
+   for(int q=0;q<4;q++){v->q[0][q]=b[q];v->q[1][q]=c[q];for(int d=0;d<2;d++){v->g[0][q][d]=b[7+2*q+d];v->g[1][q][d]=c[7+2*q+d];}}
+   double dn=v->d[0]*v->n[0]+v->d[1]*v->n[1];if(!(dn>0))goto done;
+   double bx=.5*(b[15]+c[15]),by=.5*(b[16]+c[16]);
+   double correction=(2+bx*fabs(v->d[0])+by*fabs(v->d[1]))/dn;
+   bx+=fabs(v->n[0])*correction;by+=fabs(v->n[1])*correction;
+   double scale=nu*.5*(v->rho[0]+v->rho[1])*v->area*(fabs(v->n[0])*bx+fabs(v->n[1])*by);
+   b[18]+=scale/s[i].m*fmax(1,(w->c.gamma-1)/r[i].entropy_factor);
+   c[18]+=scale/s[j].m*fmax(1,(w->c.gamma-1)/r[j].entropy_factor);
+  }
+ }
+ if(2*nf!=ne+one_sided)goto done;
+ double missing_relative=0;
+ for(int i=0;i<n;i++){
+  double*cell=mem+21*i;missing_relative=fmax(missing_relative,cell[20]/cell[17]);
+  if(!(cell[17]>0)||cell[20]>4096*DBL_EPSILON*cell[17]){
+   fprintf(stderr,"[VAR_RE_NONRECIPROCAL_GEOMETRY] i=%d missing=%.17g perimeter=%.17g\n",i,cell[20],cell[17]);goto done;
+  }
+ }
+ if(one_sided&&getenv("VP_RE_PAIR_DIAGNOSTIC"))fprintf(stderr,"[VAR_RE_SHARED_FACE] one_sided=%d relative=%.17g native_budget=%.17g\n",one_sided,missing_relative,4096*DBL_EPSILON);
+ const char*backend=getenv("GFS_MATERIAL_DIFFUSION_BACKEND");
+ if(backend&&!strcmp(backend,"c")){for(int k=0;k<nf;k++)if(!gfs_material_diff_face(faces+k,flux+k))goto done;}
+ else if(!gfs_material_diff_cuda(nf,faces,flux))goto done;
+ double spectral=0;
+ for(int i=0;i<n;i++)spectral=fmax(spectral,mem[21*i+18]);
+ if(!(spectral>0)||!isfinite(spectral))goto done;
+ double physical_dt=1/spectral;
+ for(int k=0;k<nf;k++){
+  int i=pair[2*k],j=pair[2*k+1];double factor=1;
+  if(lambda){int owner=period[i]<period[j]?i:(period[j]<period[i]?j:(i<j?i:j));factor=lambda[owner];}
+  flux[k].energy*=factor;flux[k].dye*=factor;faces[k].diff*=factor;
+  mem[21*i+19]+=flux[k].energy;mem[21*j+19]-=flux[k].energy;
+ }
+ double*concentration=malloc((size_t)n*sizeof(double));if(!concentration)goto done;
+ for(int i=0;i<n;i++)concentration[i]=w->dye[i];
+ double validity=lambda?1:physical_dt;GfsDyeFctStats fs;
+ int bounded=gfs_material_dye_fct(n,nf,pair,faces,flux,mass,concentration,lambda?1:w->re_budget,&validity,w->dye_rate,&fs);
+ free(concentration);
+ if(!bounded||(lambda&&validity<1-1e-12))goto done;
+ if(!lambda){w->re_dt=fmin(physical_dt,fs.stability_dt);a->dt=fmin(a->dt,w->re_dt);}
+ long double thermal=0,dye_mass=0,entropy=0;
+ for(int i=0;i<n;i++){
+  double Q=mem[21*i+19];r[i].heat+=Q;thermal+=Q;dye_mass+=w->dye_rate[i];
+  entropy+=Q/(r[i].entropy_factor*mem[21*i+2]);
+ }
+ w->re_heat_sum=thermal;w->re_dye_sum=dye_mass;w->re_entropy_rate=entropy;w->re_limited=fs.limited;
+ ok=1;
+ done:free(mem);free(mass);free(faces);free(flux);free(pair);return ok;
+}
+int gfs_var_pressure_set_dye(GfsVarPressureWorkspace*w,const double*c){
+ if(!w||!c||!(w->re_diff>0))return 0;
+ for(int i=0;i<w->c.n;i++)if(!isfinite(c[i])||c[i]<-256*DBL_EPSILON||c[i]>1+256*DBL_EPSILON)return 0;
+ memcpy(w->dye,c,(size_t)w->c.n*sizeof(double));return 1;
+}
+int gfs_var_pressure_get_dye_rate(GfsVarPressureWorkspace*w,double*r){
+ if(!w||!r||!(w->re_diff>0))return 0;memcpy(r,w->dye_rate,(size_t)w->c.n*sizeof(double));return 1;
+}
+int gfs_var_pressure_re_metrics(GfsVarPressureWorkspace*w,double*out){
+ if(!w||!out)return 0;out[0]=w->re_diff;out[1]=w->re_dt;out[2]=w->re_heat_sum;out[3]=w->re_dye_sum;out[4]=w->re_entropy_rate;out[5]=w->re_limited;return 1;
+}
