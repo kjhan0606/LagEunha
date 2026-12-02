@@ -13,4 +13,4 @@ for t in $(python3 -c "print(' '.join('%g'%(0.5*k) for k in range(1,int(round(2*
   ic=$(python3 -c "import json;print(json.loads(open('runs/local-$o.out').read().strip().splitlines()[-1])['output'])")
   echo "[$(date '+%Y-%m-%d %H:%M')] lec_chain $name: $o done" >> runs/JOBS.txt
 done
-touch runs/lec_${name}.done
+echo $tend > runs/lec_${name}.done

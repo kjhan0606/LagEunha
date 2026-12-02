@@ -45,9 +45,12 @@ def main():
           % (tref, t, S, S_ref, (S-S_ref)/S_ref, L2, N, 2*N, len(z)))
     if len(sys.argv) > 4:
         import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(1, 2, figsize=(6, 6), sharey=True)
+        fig, ax = plt.subplots(1, 2, figsize=(7.5, 3.6), sharey=True)       # Lecoanet+2016 Fig. 1 style: z in [0, 1], RdBu_r
         for a, f, lab in zip(ax, (cm, cr), ('dynamic variational', 'reference (Lecoanet+2016)')):
-            a.imshow(f, origin='lower', extent=[0, 1, 0, 2], cmap='viridis', vmin=0, vmax=1); a.set_title('%s, t=%.2f' % (lab, t), fontsize=8)
+            im = a.imshow(f[:N], origin='lower', extent=[0, 1, 0, 1], cmap='RdBu_r', vmin=0, vmax=1, interpolation='nearest')
+            a.set_title('%s, t=%.2f' % (lab, t), fontsize=9); a.set_xlabel(r'$x/L_x$')
+        ax[0].set_ylabel(r'$z$')
+        cb = fig.colorbar(im, ax=list(ax), fraction=0.025, pad=0.02); cb.set_label('c')
         fig.savefig(sys.argv[4], dpi=150, bbox_inches='tight')
 
 
