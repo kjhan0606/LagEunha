@@ -34,6 +34,8 @@ typedef struct {
  double *gdot,*sr,*lam,*load;   /* per edge: d(d^2)/dt, (W_i-W_j)/d^2, ownership multiplier; per cell: slip load */
  int *pair,*pairedge;            /* dominant-pair blocks of the local sweeps (partner cell, its edge; -1 = none) */
  SharedEdge *edge;
+ int *frow,*fcol;double *fmat;   /* both triangles row by row, for the parallel residual (2026-12-02) */
+ int *ioff,*inc;                 /* edges of every cell in edge order, for the heat gather */
 #ifdef GFS_VAR_GPU_PCG
  void *cuda_rows;
  int cuda_success,cuda_rejected;
@@ -50,6 +52,7 @@ static void shared_free(SharedGraph*g){
  free(g->row);free(g->col);free(g->fixed);free(g->mat);free(g->work);
  free(g->rhs);free(g->sol);free(g->lower);free(g->upper);free(g->kin);
  free(g->rate);free(g->lambda);free(g->diag);free(g->trace);free(g->drive);free(g->edge);free(g->local_heat);free(g->gdot);free(g->sr);free(g->lam);free(g->load);free(g->pair);free(g->pairedge);
+ free(g->frow);free(g->fcol);free(g->fmat);free(g->ioff);free(g->inc);g->frow=g->fcol=g->ioff=g->inc=NULL;g->fmat=NULL;
 }
 static void shared_rate_bounds(double fraction,double cap,double motion,double horizon,
                                double *lower,double *upper){
@@ -65,9 +68,11 @@ static int v3_metric_pass=0;
 /* Patch instance of the local ticks: rows [v3_nfree, n) are prescribed sites; their weight rates are given
  * (v3_tail[0] kinematic part, v3_tail[1] slip of the graph in use) and are not relaxed. v3_nfree = 0: every row free. */
 static int v3_nfree=0;static const double *v3_tail[2]={NULL,NULL};
+static int shared_inc3(SharedGraph*g);
 static int shared_make(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
                        FaceShapeCell*c,SharedGraph*g){
  int n=w->c.n,ne=w->row[n];g->n=n;
+ free(g->frow);free(g->fcol);free(g->fmat);free(g->ioff);free(g->inc);g->frow=g->fcol=g->ioff=g->inc=NULL;g->fmat=NULL;
  #define SH_ALLOC(p,num) g->p=calloc((size_t)(num),sizeof(*g->p));if(!g->p)return 0
  SH_ALLOC(row,n+1);SH_ALLOC(col,ne+n);SH_ALLOC(mat,ne+n);SH_ALLOC(work,ne+n);
  SH_ALLOC(fixed,n);SH_ALLOC(rhs,2*n);SH_ALLOC(sol,2*n);SH_ALLOC(lower,n);SH_ALLOC(upper,n);
@@ -200,6 +205,52 @@ static int shared_make(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   }
  }
  if(asm_bad){free(asm_v);free(asm_off);free(chord_hp);free(chord_off);return 0;}
+ /* 2026-12-02: rows, edges and per-cell sums in parallel; each sum is formed in the serial edge order (bitwise the
+  * serial loop below, which is kept for small meshes) */
+ int *ecnt=n>2048?malloc((size_t)(n+1)*sizeof(int)):NULL,*ucnt=ecnt?malloc((size_t)(n+1)*sizeof(int)):NULL;
+ SharedEntry *ent=ucnt?malloc((size_t)(asm_off[n]+1)*sizeof(SharedEntry)):NULL;long*eslot=NULL;
+ if(ent){
+  #pragma omp parallel for schedule(static)
+  for(int i=0;i<n;i++){
+   const GfsFvGeometry*geom=w->mesh.geometry+i;SharedEntry*e=ent+asm_off[i];int cnt=0;
+   for(int k=0;k<geom->faces;k++){const int j=geom->face[k].j;if(j<=i)continue;e[cnt++]=(SharedEntry){j,asm_v[4*(asm_off[i]+k)+2]};}
+   ecnt[i]=cnt;
+   qsort(e,cnt,sizeof(*e),shared_order);
+   int u=0;for(int k=0;k<cnt;k++)if(!(k&&e[k].j==e[k-1].j))u++;
+   ucnt[i]=u;
+  }
+  int*eoff=malloc((size_t)(n+1)*sizeof(int));eslot=malloc((size_t)(ne+1)*sizeof(long));
+  if(!eoff||!eslot){free(eoff);free(eslot);free(ent);free(ucnt);free(ecnt);free(asm_v);free(asm_off);free(chord_hp);free(chord_off);return 0;}
+  eoff[0]=g->nf;{int z=g->nz;for(int i=0;i<n;i++){g->row[i]=z;z+=1+ucnt[i];eoff[i+1]=eoff[i]+ecnt[i];}g->nz=z;}
+  #pragma omp parallel for schedule(static)
+  for(int i=0;i<n;i++){
+   c[i].cap_motion=0;g->lower[i]=-INFINITY;g->upper[i]=INFINITY;
+   const GfsFvGeometry*geom=w->mesh.geometry+i;int ed=eoff[i];
+   for(int k=0;k<geom->faces;k++){
+    const GfsFvNativeFace*f=geom->face+k;int j=f->j;if(j<=i)continue;
+    const double *o=asm_v+4*(asm_off[i]+k);const double zi=o[0],zj=o[1];
+    {double gd=0;for(int a=0;a<3;a++)gd+=2*f->r[a]*(vp_sign(f->mirror,a)*s[j].v[a]-s[i].v[a]);
+     g->gdot[ed]=gd;g->sr[ed]=f->mirror?0:(s[i].W-s[j].W)/(f->distance*f->distance);}
+    g->edge[ed]=(SharedEdge){i,j,f,zi,zj};eslot[ed]=asm_off[i]+k;ed++;
+   }
+   int z=g->row[i];g->col[z++]=i;const SharedEntry*e=ent+asm_off[i];
+   for(int k=0;k<ecnt[i];k++){
+    if(k&&e[k].j==e[k-1].j)g->mat[z-1]-=e[k].k;
+    else{g->mat[z]=-e[k].k;g->col[z++]=e[k].j;}
+   }
+  }
+  g->nf=eoff[n];
+  free(eoff);free(ent);free(ucnt);free(ecnt);ent=NULL;
+  if(!shared_inc3(g)){free(eslot);free(asm_v);free(asm_off);free(chord_hp);free(chord_off);return 0;}
+  #pragma omp parallel for schedule(static)
+  for(int t=0;t<n;t++)for(int q=g->ioff[t];q<g->ioff[t+1];q++){
+   const int k=g->inc[q]>>1;const double*o=asm_v+4*eslot[k];const double K=o[2],projected=o[3];
+   g->diag[t]+=K;
+   if(g->inc[q]&1)g->trace[t]-=projected;else g->trace[t]+=projected;
+  }
+  free(eslot);
+ }else{
+ free(ent);free(ucnt);free(ecnt);
  for(int i=0;i<n;i++){
   c[i].cap_motion=0;g->lower[i]=-INFINITY;g->upper[i]=INFINITY;
   const GfsFvGeometry*geom=w->mesh.geometry+i;
@@ -220,6 +271,7 @@ static int shared_make(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
    if(k&&entry[k].j==entry[k-1].j)g->mat[g->nz-1]-=entry[k].k;
    else{g->mat[g->nz]=-entry[k].k;g->col[g->nz++]=entry[k].j;}
   }
+ }
  }
  g->row[n]=g->nz;
  for(int i=0;i<n;i++){
@@ -452,14 +504,59 @@ static int v3_weight_local(void){static int v=-1;if(v<0){const char*e=getenv("GF
 static int v3_pair_block(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_PAIR_BLOCK");v=e&&!strcmp(e,"1");}return v;}
 static double shared_edge_K(const SharedEdge e){const double d=e.f->distance;return e.f->area*(e.left_z+e.right_z)/(4*d*d);}
 static void shared_pairs(SharedGraph*g){
+ #pragma omp parallel for schedule(static)
  for(int i=0;i<g->n;i++){g->pair[i]=-1;g->pairedge[i]=-1;}
  if(!v3_pair_block())return;
+ /* 2026-12-02: the candidate test in parallel, the greedy assignment over the candidates in edge order */
+ unsigned char*cand=malloc((size_t)g->nf+1);
+ if(cand){
+  #pragma omp parallel for schedule(static)
+  for(int k=0;k<g->nf;k++){const SharedEdge e=g->edge[k];const double K=shared_edge_K(e);
+   cand[k]=!(e.i==e.j||!(K>.5*fmax(g->diag[e.i],g->diag[e.j])))&&!(v3_nfree&&(e.i>=v3_nfree||e.j>=v3_nfree));}
+ }
  for(int k=0;k<g->nf;k++){
-  const SharedEdge e=g->edge[k];const double K=shared_edge_K(e);
-  if(e.i==e.j||!(K>.5*fmax(g->diag[e.i],g->diag[e.j])))continue;
-  if(v3_nfree&&(e.i>=v3_nfree||e.j>=v3_nfree))continue;
+  const SharedEdge e=g->edge[k];
+  if(cand){if(!cand[k])continue;}
+  else{const double K=shared_edge_K(e);
+   if(e.i==e.j||!(K>.5*fmax(g->diag[e.i],g->diag[e.j])))continue;
+   if(v3_nfree&&(e.i>=v3_nfree||e.j>=v3_nfree))continue;}
   if(g->pair[e.i]>=0||g->pair[e.j]>=0)continue;
   g->pair[e.i]=e.j;g->pair[e.j]=e.i;g->pairedge[e.i]=g->pairedge[e.j]=k;
+ }
+ free(cand);
+}
+/* Both triangles of the matrix row by row: row t lists the lower neighbours i < t in ascending i (the order in which the
+ * serial edge loop reaches res[t]), then its own upper entries in column order; summing a row in this order gives the
+ * bits of the serial loop. Edge incidence per cell in edge order for the heat gather. */
+static int shared_full3(SharedGraph*g){
+ if(g->frow)return 1;
+ const int n=g->n,m=2*(g->nz-n);
+ g->frow=calloc((size_t)n+2,sizeof(int));g->fcol=malloc((size_t)(m+1)*sizeof(int));g->fmat=malloc((size_t)(m+1)*sizeof(double));
+ int *pos=malloc((size_t)(n+1)*sizeof(int));
+ if(!g->frow||!g->fcol||!g->fmat||!pos){free(pos);free(g->frow);free(g->fcol);free(g->fmat);g->frow=g->fcol=NULL;g->fmat=NULL;return 0;}
+ for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){g->frow[i+1]++;g->frow[g->col[k]+1]++;}
+ for(int i=0;i<n;i++){g->frow[i+1]+=g->frow[i];pos[i]=g->frow[i];}
+ for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){const int j=g->col[k];g->fcol[pos[j]]=i;g->fmat[pos[j]++]=g->mat[k];}
+ for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){g->fcol[pos[i]]=g->col[k];g->fmat[pos[i]++]=g->mat[k];}
+ free(pos);return 1;
+}
+static int shared_inc3(SharedGraph*g){
+ if(g->ioff)return 1;
+ const int n=g->n,nf=g->nf;
+ g->ioff=calloc((size_t)n+2,sizeof(int));g->inc=malloc((size_t)(2*nf+1)*sizeof(int));int*pos=malloc((size_t)(n+1)*sizeof(int));
+ if(!g->ioff||!g->inc||!pos){free(pos);free(g->ioff);free(g->inc);g->ioff=g->inc=NULL;return 0;}
+ for(int k=0;k<nf;k++){g->ioff[g->edge[k].i+1]++;g->ioff[g->edge[k].j+1]++;}
+ for(int i=0;i<n;i++){g->ioff[i+1]+=g->ioff[i];pos[i]=g->ioff[i];}
+ for(int k=0;k<nf;k++){g->inc[pos[g->edge[k].i]++]=2*k;g->inc[pos[g->edge[k].j]++]=2*k+1;}
+ free(pos);return 1;
+}
+/* res = b - diag u - (off-diagonal part) u (b = NULL: b given in res already is not used) */
+static void shared_residual3(const SharedGraph*g,const double*b,const double*u,double*res){
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<g->n;i++){
+  double r=b[i]-g->diag[i]*u[i];
+  for(int k=g->frow[i];k<g->frow[i+1];k++)r-=g->fmat[k]*u[g->fcol[k]];
+  res[i]=r;
  }
 }
 static void shared_block_solve(const SharedGraph*g,const double*res,double*x){
@@ -472,7 +569,7 @@ static void shared_block_solve(const SharedGraph*g,const double*res,double*x){
   x[i]=(dj*res[i]+K*res[j])/det;
  }
 }
-static void shared_block_heat(const SharedGraph*g,int it,int sweeps,const double*x,double*heat){
+static void shared_block_heat_serial(const SharedGraph*g,int it,int sweeps,const double*x,double*heat){
  const int n=g->n;
  if(2*it<sweeps)for(int i=0;i<n;i++){
   const int j=g->pair[i];
@@ -488,17 +585,45 @@ static void shared_block_heat(const SharedGraph*g,int it,int sweeps,const double
   heat[e.i]+=hf*e.left_z/Z;heat[e.j]+=hf*e.right_z/Z;
  }
 }
+/* 2026-12-02: the same heat, every cell gathering its terms in the order of the serial loops */
+static void shared_block_heat(const SharedGraph*g,int it,int sweeps,const double*x,double*heat){
+ const int n=g->n;
+ if(!g->ioff&&!shared_inc3((SharedGraph*)g)){shared_block_heat_serial(g,it,sweeps,x,heat);return;}
+ if(2*it<sweeps){
+  #pragma omp parallel for schedule(static)
+  for(int t=0;t<n;t++){
+   const int j=g->pair[t];
+   if(j<0){heat[t]+=.5*g->diag[t]*x[t]*x[t];continue;}
+   const SharedEdge e=g->edge[g->pairedge[t]];const double K=shared_edge_K(e),Z=e.left_z+e.right_z;
+   const int lo=t<j?t:j,hi=t<j?j:t;
+   const double hp=.5*K*(x[lo]-x[hi])*(x[lo]-x[hi]);
+   if(t==lo){heat[t]+=.5*(g->diag[t]-K)*x[t]*x[t];heat[t]+=hp*(t==e.i?e.left_z:e.right_z)/Z;}
+   else{heat[t]+=hp*(t==e.i?e.left_z:e.right_z)/Z;heat[t]+=.5*(g->diag[t]-K)*x[t]*x[t];}
+  }
+ }
+ if(2*it+1<sweeps){
+  #pragma omp parallel for schedule(static)
+  for(int t=0;t<n;t++)for(int q=g->ioff[t];q<g->ioff[t+1];q++){
+   const int k=g->inc[q]>>1;const SharedEdge e=g->edge[k];const double Z=e.left_z+e.right_z,d=e.f->distance;
+   const double qq=g->pairedge[e.i]==k?x[e.i]-x[e.j]:x[e.i]+x[e.j];
+   const double hf=.25*e.f->area*Z/(4*d*d)*qq*qq;
+   heat[t]+=hf*((g->inc[q]&1)?e.right_z:e.left_z)/Z;
+  }
+ }
+}
 /* m sweeps of the slip problem for a given load (same decomposition as in shared_local) */
 static void local_slip3(const SharedGraph*g,int sweeps,const double*load,double*res,double*x,double*y,double*heat){
  const int n=g->n;
  #pragma omp parallel for schedule(static)
  for(int i=0;i<n;i++){y[i]=v3_nfree&&i>=v3_nfree&&v3_tail[1]?v3_tail[1][i]:0;heat[i]=0;}
  for(int it=0;it<sweeps;it++){
+  if(g->frow||shared_full3((SharedGraph*)g))shared_residual3(g,load,y,res);
+  else{
   #pragma omp parallel for schedule(static)
   for(int i=0;i<n;i++)res[i]=load[i]-g->diag[i]*y[i];
   for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){
    int j=g->col[k];res[i]-=g->mat[k]*y[j];res[j]-=g->mat[k]*y[i];
-  }
+  }}
   shared_block_solve(g,res,x);
   #pragma omp parallel for schedule(static)
   for(int i=0;i<n;i++)y[i]+=.5*x[i];
@@ -515,11 +640,17 @@ static int shared_local(SharedGraph*g,GfsVarPressureAudit*a){
  for(int it=0;it<sweeps;it++){
   for(int col=0;col<2;col++){
    double *u=col?y:g->kin;
+   if(g->frow||shared_full3(g)){
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<n;i++){double r=(col?g->drive[i]-g->trace[i]:g->trace[i])-g->diag[i]*u[i];
+     for(int k=g->frow[i];k<g->frow[i+1];k++)r-=g->fmat[k]*u[g->fcol[k]];
+     res[i]=r;}
+   }else{
    #pragma omp parallel for schedule(static)
    for(int i=0;i<n;i++)res[i]=(col?g->drive[i]-g->trace[i]:g->trace[i])-g->diag[i]*u[i];
    for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){
     int j=g->col[k];res[i]-=g->mat[k]*u[j];res[j]-=g->mat[k]*u[i];
-   }
+   }}
    shared_block_solve(g,res,x);
    #pragma omp parallel for schedule(static)
    for(int i=0;i<n;i++)u[i]+=.5*x[i];

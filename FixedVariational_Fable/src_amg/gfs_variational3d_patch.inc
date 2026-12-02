@@ -79,7 +79,19 @@ static int v3_patch_evaluate(V3Patch*P,const GfsVarPressureState*cur,double hf,d
 }
 /* levels of block steps: a cell is at most one level coarser than a face neighbour (as 2D gfs_var_level_limit) */
 static void v3_level_limit(const Var3*b3,int n,int*lev){
+    /* least fixed point lev_i >= lev_j - 1 above the input: Jacobi sweeps in parallel reach the same integers (2026-12-02) */
+    int*next=malloc((size_t)(n>0?n:1)*sizeof(int));
+    if(!next){
     for(int pass=0,changed=1;changed&&pass<64;pass++){changed=0;
         for(int i=0;i<n;i++){const GfsFvGeometry*g=b3->w.mesh.geometry+i;
             for(int k=0;k<g->faces;k++){const int j=g->face[k].j;if(j<0||j>=n)continue;if(lev[i]<lev[j]-1){lev[i]=lev[j]-1;changed=1;}}}}
+    return;}
+    for(int pass=0,changed=1;changed&&pass<4096;pass++){changed=0;
+        #pragma omp parallel for schedule(static) reduction(|:changed)
+        for(int i=0;i<n;i++){const GfsFvGeometry*g=b3->w.mesh.geometry+i;int l=lev[i];
+            for(int k=0;k<g->faces;k++){const int j=g->face[k].j;if(j<0||j>=n)continue;if(l<lev[j]-1)l=lev[j]-1;}
+            next[i]=l;if(l!=lev[i])changed=1;}
+        memcpy(lev,next,(size_t)n*sizeof(int));
+    }
+    free(next);
 }

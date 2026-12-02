@@ -11,4 +11,4 @@ run/analysis scripts and notes; no binaries, run outputs or backup copies). It b
 - `runs/*.sh` run/chain/watch scripts, `runs/ADOPTED_FLAGS.sh` adopted configuration and builds,
   `runs/JOBS.txt` complete log of runs, decisions and results
 - `analysis/` analysis and figure scripts; `session_tools/` helper files from the working sessions
-- Adopted builds at this snapshot: 1D p37, 2D v168 (v161 physics + OpenMP), 3D solver_cd68a
+- Adopted builds at this snapshot: 1D p37, 2D v168 (v161 physics + OpenMP), 3D solver_cd70a (cd68a physics + OpenMP)

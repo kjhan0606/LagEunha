@@ -273,6 +273,44 @@ static int v3_prepare_rates(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,doub
     return 1;
 }
 
+/* 2026-12-02: slot incidence of one evaluation (slot = v3_fo[i] + k). v3_inc lists, for every cell t in ascending slot
+ * order, the slots that write into t: its own faces (role 1), faces of other cells pointing at t (role 2), faces to its
+ * own image (role 3); built by a parallel counting sort, valid for the current geometry only. */
+static long *v3_fo=NULL,*v3_io=NULL,*v3_inc=NULL;static int v3_fo_n=0;static long v3_inc_cap=0;
+static int v3_incidence(const GfsVarPressureWorkspace*w){
+    const int n=w->c.n;
+    {static int si=-1;if(si<0){const char*e=getenv("GFS_VAR_SERIAL_GATHER");si=e&&!strcmp(e,"1");}if(si||n<=2048)return 0;}
+    if(v3_fo_n<n){free(v3_fo);free(v3_io);v3_fo=malloc((size_t)(n+1)*sizeof(long));v3_io=malloc((size_t)(n+2)*sizeof(long));v3_fo_n=v3_fo&&v3_io?n:0;if(!v3_fo_n)return 0;}
+    v3_fo[0]=0;for(int i=0;i<n;i++)v3_fo[i+1]=v3_fo[i]+w->mesh.geometry[i].faces;
+    const long T=v3_fo[n];
+    if(v3_inc_cap<2*T+1){free(v3_inc);v3_inc=malloc((size_t)(2*T+1)*sizeof(long));v3_inc_cap=v3_inc?2*T+1:0;if(!v3_inc)return 0;}
+    long*cnt=calloc((size_t)n+2,sizeof(long));if(!cnt)return 0;
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;long own=0;
+        for(int k=0;k<g->faces;k++){const int j=g->face[k].j;own++;
+            if(j!=i&&j>=0&&j<n){
+                #pragma omp atomic
+                cnt[j+1]++;}}
+        #pragma omp atomic
+        cnt[i+1]+=own;}
+    v3_io[0]=0;for(int i=0;i<n;i++)v3_io[i+1]=v3_io[i]+cnt[i+1];
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<n;i++)cnt[i]=v3_io[i];
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;
+        for(int k=0;k<g->faces;k++){const int j=g->face[k].j;const long sl=v3_fo[i]+k;long p;
+            #pragma omp atomic capture
+            p=cnt[i]++;
+            v3_inc[p]=(sl<<2)|(j==i?3:1);
+            if(j!=i&&j>=0&&j<n){
+                #pragma omp atomic capture
+                p=cnt[j]++;
+                v3_inc[p]=(sl<<2)|2;}}}
+    #pragma omp parallel for schedule(dynamic,256)
+    for(int t=0;t<n;t++){long*e=v3_inc+v3_io[t];const long m=v3_io[t+1]-v3_io[t];
+        for(long a=1;a<m;a++){const long x=e[a];long c=a-1;while(c>=0&&(e[c]>>2)>(x>>2)){e[c+1]=e[c];c--;}e[c+1]=x;}}
+    free(cnt);return 1;
+}
 static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon,
                   double *bound,double *defect,int *active){
     GfsVarPressureWorkspace*w=&b->w;int n=w->c.n;
@@ -360,6 +398,7 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
     }else if(v3_weight_local())for(int i=0;i<n;i++)heat[i]+=graph.local_heat[i];
     if(getenv("LAG3D_CONTACT_TIMING"))fprintf(stderr,"[rhs timing] constrained=%.3f contact=%.3f\n",tc1-tc0,omp_get_wtime()-tc1);
     if(contact<0){free(heat);free(yK);goto done;}
+    #pragma omp parallel for schedule(static)
     for(int i=0;i<n;i++){
         r[i].heat+=heat[i];
         for(int a=0;a<3;a++)r[i].force[a]+=b->shape[i].contact_force[a];
@@ -367,6 +406,22 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
     free(heat);
     *active=audit.active;
     if(b->kin_last)for(int i=0;i<n;i++){b->kin_last[i]=graph.kin[i];b->y_last[i]=yK?yK[i]:graph.rate[i]-graph.kin[i];}
+    /* 2026-12-02: each cell gathers the edge terms in edge order (graph incidence), bitwise the serial edge loop */
+    if(!v3_trace_split()&&(contact||v3_weight_local())&&n>2048&&(graph.ioff||shared_inc3(&graph))){
+        #pragma omp parallel for schedule(static)
+        for(int t=0;t<n;t++)for(int q=graph.ioff[t];q<graph.ioff[t+1];q++){
+            const int k=graph.inc[q]>>1;SharedEdge e=graph.edge[k];int i=e.i,j=e.j;const GfsFvNativeFace*f=e.f;
+            double z=yK?.5*(yK[i]-yK[j])/f->distance:.5*(graph.rate[i]-graph.rate[j]-(graph.kin[i]-graph.kin[j]))/f->distance;
+            double force=f->area*(e.left_z+e.right_z)*z;
+            if(t==i)for(int a=0;a<3;a++){
+                r[i].force[a]+=force*(.5*f->normal[a]-f->centroid[a]/f->distance);
+                for(int d=0;d<3;d++){double v=.5*force*f->normal[a];b->dual[i][a][d]+=v*f->centroid[d];}
+            }else for(int a=0;a<3;a++){
+                r[j].force[a]+=force*(.5*f->normal[a]-(f->r[a]-f->centroid[a])/f->distance);
+                for(int d=0;d<3;d++){double v=.5*force*f->normal[a];b->dual[j][a][d]+=v*(f->centroid[d]-f->r[d]);}
+            }
+        }
+    }else
     for(int k=0;k<graph.nf;k++){
         SharedEdge e=graph.edge[k];int i=e.i,j=e.j;const GfsFvNativeFace*f=e.f;
         double z=yK?.5*(yK[i]-yK[j])/f->distance:.5*(graph.rate[i]-graph.rate[j]-(graph.kin[i]-graph.kin[j]))/f->distance;
@@ -398,7 +453,44 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
         for(int a=0;a<3;a++){r[e.i].force[a]-=2*l*f->r[a];r[e.j].force[a]+=vp_sign(f->mirror,a)*2*l*f->r[a];}
     }
     double residual=0,row_scale=0,gap=0;
-    shared_L(&graph,graph.rate,graph.sol);
+    if(graph.frow&&n>2048){   /* y = L x row by row in parallel, in the serial order of each row (2026-12-02) */
+        #pragma omp parallel for schedule(static)
+        for(int t=0;t<n;t++){double y=0;
+            for(int k=graph.frow[t];k<graph.frow[t+1];k++){const int j=graph.fcol[k];
+                if(j<t){const double a=(-graph.fmat[k])*(graph.rate[j]-graph.rate[t]);y-=a;}
+                else{const double a=(-graph.fmat[k])*(graph.rate[t]-graph.rate[j]);y+=a;}}
+            graph.sol[t]=y;}
+    }else shared_L(&graph,graph.rate,graph.sol);
+    double *padj=v3_incidence(w)?malloc(3*(size_t)v3_fo[n]*sizeof(double)+24):NULL;
+    if(padj){
+        double bmin=*bound;
+        #pragma omp parallel for schedule(static) reduction(max:residual,row_scale,gap) reduction(min:bmin)
+        for(int i=0;i<n;i++){
+            GfsFvGeometry*g=w->mesh.geometry+i;FaceShapeCell*c=b->shape+i;
+            double lambda=graph.lambda[i];r[i].etadot=graph.rate[i];
+            residual=fmax(residual,fabs(graph.drive[i]-lambda-graph.sol[i]));
+            row_scale=fmax(row_scale,fabs(graph.drive[i])+fabs(lambda)+graph.diag[i]*fabs(graph.rate[i]));
+            gap=fmax(gap,fmax(graph.lower[i]-graph.rate[i],graph.rate[i]-graph.upper[i]));
+            for(int k=0;k<g->faces;k++){
+                const GfsFvNativeFace*f=g->face+k;int j=f->j;
+                double wt=v3_kin_fit_weight(f->area,f->distance),t[3];
+                for(int a=0;a<3;a++)t[a]=wt*v3_dot(c->inv[a],f->r);
+                for(int a=0;a<3;a++)padj[3*(v3_fo[i]+k)+a]=v3_dot(b->dual[i][a],t);
+                double flow=.5*f->area/f->distance*(graph.rate[i]-graph.rate[j]);
+                r[i].Vdot+=flow;c->cov_work+=flow*(v3_dp(g,f,c)+(v3_mnm_mode()==3?v3_mnm_delta(w,b->shape,u,i,g,f,NULL):0));
+            }
+            r[i].Kdot=(r[i].heat-c->cov_work)*u[i].K/u[i].U;
+            double h=cbrt(u[i].V);
+            {const double cb=s->courant*h/(s->cs[i]+h*fabs(r[i].Vdot)/u[i].V);bmin=fmin(bmin,cb);if(b->cell_bound)b->cell_bound[i]=fmin(b->cell_bound[i],cb);if(b->cell_sig)b->cell_sig[i]=fmin(b->cell_sig[i],cb);}
+        }
+        *bound=bmin;
+        #pragma omp parallel for schedule(static)
+        for(int t=0;t<n;t++)for(long q=v3_io[t];q<v3_io[t+1];q++){
+            const long sl=v3_inc[q]>>2;const int role=(int)(v3_inc[q]&3);
+            for(int a=0;a<3;a++){const double adj=padj[3*sl+a];if(role&1)r[t].force[a]-=adj;if(role&2)r[t].force[a]+=adj;}
+        }
+        free(padj);
+    }else
     for(int i=0;i<n;i++){
         GfsFvGeometry*g=w->mesh.geometry+i;FaceShapeCell*c=b->shape+i;
         double lambda=graph.lambda[i];r[i].etadot=graph.rate[i];
