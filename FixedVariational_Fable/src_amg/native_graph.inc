@@ -532,22 +532,57 @@ static int shared_full3(SharedGraph*g){
  if(g->frow)return 1;
  const int n=g->n,m=2*(g->nz-n);
  g->frow=calloc((size_t)n+2,sizeof(int));g->fcol=malloc((size_t)(m+1)*sizeof(int));g->fmat=malloc((size_t)(m+1)*sizeof(double));
- int *pos=malloc((size_t)(n+1)*sizeof(int));
- if(!g->frow||!g->fcol||!g->fmat||!pos){free(pos);free(g->frow);free(g->fcol);free(g->fmat);g->frow=g->fcol=NULL;g->fmat=NULL;return 0;}
- for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){g->frow[i+1]++;g->frow[g->col[k]+1]++;}
- for(int i=0;i<n;i++){g->frow[i+1]+=g->frow[i];pos[i]=g->frow[i];}
- for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){const int j=g->col[k];g->fcol[pos[j]]=i;g->fmat[pos[j]++]=g->mat[k];}
- for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){g->fcol[pos[i]]=g->col[k];g->fmat[pos[i]++]=g->mat[k];}
- free(pos);return 1;
+ int *pos=malloc((size_t)(n+1)*sizeof(int)),*lc=calloc((size_t)n+1,sizeof(int));
+ if(!g->frow||!g->fcol||!g->fmat||!pos||!lc){free(pos);free(lc);free(g->frow);free(g->fcol);free(g->fmat);g->frow=g->fcol=NULL;g->fmat=NULL;return 0;}
+ /* 2026-12-02: counts and fills in parallel; the lower part of every row is then sorted by the row index i, which is the
+  * order of the serial fill (rows i ascending), so the arrays equal those of the serial construction */
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){
+  #pragma omp atomic
+  lc[g->col[k]]++;}
+ for(int i=0;i<n;i++)g->frow[i+1]=g->frow[i]+lc[i]+(g->row[i+1]-g->row[i]-1);
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<n;i++)pos[i]=g->frow[i];
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<n;i++)for(int k=g->row[i]+1;k<g->row[i+1];k++){const int j=g->col[k];int p;
+  #pragma omp atomic capture
+  p=pos[j]++;
+  g->fcol[p]=i;g->fmat[p]=g->mat[k];}
+ #pragma omp parallel for schedule(dynamic,256)
+ for(int t=0;t<n;t++){
+  const int a=g->frow[t],e=a+lc[t];
+  for(int x=a+1;x<e;x++){const int ci=g->fcol[x];const double cm=g->fmat[x];int y=x-1;
+   while(y>=a&&g->fcol[y]>ci){g->fcol[y+1]=g->fcol[y];g->fmat[y+1]=g->fmat[y];y--;}g->fcol[y+1]=ci;g->fmat[y+1]=cm;}
+  int p=e;for(int k=g->row[t]+1;k<g->row[t+1];k++){g->fcol[p]=g->col[k];g->fmat[p++]=g->mat[k];}
+ }
+ free(pos);free(lc);return 1;
 }
 static int shared_inc3(SharedGraph*g){
  if(g->ioff)return 1;
  const int n=g->n,nf=g->nf;
  g->ioff=calloc((size_t)n+2,sizeof(int));g->inc=malloc((size_t)(2*nf+1)*sizeof(int));int*pos=malloc((size_t)(n+1)*sizeof(int));
  if(!g->ioff||!g->inc||!pos){free(pos);free(g->ioff);free(g->inc);g->ioff=g->inc=NULL;return 0;}
- for(int k=0;k<nf;k++){g->ioff[g->edge[k].i+1]++;g->ioff[g->edge[k].j+1]++;}
- for(int i=0;i<n;i++){g->ioff[i+1]+=g->ioff[i];pos[i]=g->ioff[i];}
- for(int k=0;k<nf;k++){g->inc[pos[g->edge[k].i]++]=2*k;g->inc[pos[g->edge[k].j]++]=2*k+1;}
+ /* 2026-12-02: parallel counting sort, then every list sorted by edge index (= the serial fill order) */
+ #pragma omp parallel for schedule(static)
+ for(int k=0;k<nf;k++){
+  #pragma omp atomic
+  g->ioff[g->edge[k].i+1]++;
+  #pragma omp atomic
+  g->ioff[g->edge[k].j+1]++;}
+ for(int i=0;i<n;i++)g->ioff[i+1]+=g->ioff[i];
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<n;i++)pos[i]=g->ioff[i];
+ #pragma omp parallel for schedule(static)
+ for(int k=0;k<nf;k++){int p;
+  #pragma omp atomic capture
+  p=pos[g->edge[k].i]++;
+  g->inc[p]=2*k;
+  #pragma omp atomic capture
+  p=pos[g->edge[k].j]++;
+  g->inc[p]=2*k+1;}
+ #pragma omp parallel for schedule(dynamic,256)
+ for(int t=0;t<n;t++){int*e=g->inc+g->ioff[t];const int mm=g->ioff[t+1]-g->ioff[t];
+  for(int x=1;x<mm;x++){const int v=e[x];int y=x-1;while(y>=0&&e[y]>v){e[y+1]=e[y];y--;}e[y+1]=v;}}
  free(pos);return 1;
 }
 /* res = b - diag u - (off-diagonal part) u (b = NULL: b given in res already is not used) */

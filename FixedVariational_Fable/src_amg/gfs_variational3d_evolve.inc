@@ -640,6 +640,28 @@ static int v3_rings(const Var3*b3,int n,const unsigned char*seed,int rings,int*d
     }
     return nl;
 }
+/* Number of cells within `rings` face rings of the seeds (the count v3_rings returns), by a parallel ring expansion
+ * over each cell's own face list (2026-12-02); next is a work array of n ints. */
+static int v3_rings_count(const Var3*b3,int n,const unsigned char*seed,int rings,int*depth,int*next){
+    if(n<=4096)return v3_rings(b3,n,seed,rings,depth,next);
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<n;i++){depth[i]=seed[i]?0:-1;next[i]=depth[i];}
+    for(int d=0;d<rings;d++){
+        #pragma omp parallel for schedule(static)
+        for(int i=0;i<n;i++){
+            if(depth[i]!=d)continue;
+            const GfsFvGeometry*g=b3->w.mesh.geometry+i;
+            for(int k=0;k<g->faces;k++){const int j=g->face[k].j;if(j>=0&&j<n&&depth[j]<0){
+                #pragma omp atomic write
+                next[j]=d+1;}}
+        }
+        memcpy(depth,next,(size_t)n*sizeof(int));
+    }
+    long c=0;
+    #pragma omp parallel for schedule(static) reduction(+:c)
+    for(int i=0;i<n;i++)c+=depth[i]>=0;
+    return (int)c;
+}
 /* LAG3D_VAR_LOCAL_DIAG=K (DIAGNOSTIC): what local ticks could gain. For macro steps H = 2^l x (smallest bound):
  * cells with a bound below H, the patch they need (K rings + 2 rings of samples) and the cost of a macro step
  * relative to whole-mesh ticks, (1 + (2^l - 1) patch/n) / 2^l. */
@@ -711,7 +733,7 @@ static int v3_kdk(g3sim*s,Var3*b3,const GfsVarPressureState*b,const Var3Rate*r0,
                 long ns=0;V3_SEED(j,lv);
                 for(int i=0;i<n;i++){sd[i]=lv[i]>0;ns+=sd[i];}
                 if(!ns)continue;
-                const int nm=v3_rings(b3,n,sd,K,dep,lst);
+                const int nm=v3_rings_count(b3,n,sd,K,dep,lst);
                 const double Nj=ldexp(1.,Lmax-j),cost=(1+(Nj+(slow_on?1:-1))*(double)nm/n)*ldexp(1.,j);
                 if(cost<best){best=cost;bj=j;}
             }
