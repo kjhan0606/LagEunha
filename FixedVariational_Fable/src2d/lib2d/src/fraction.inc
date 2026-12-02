@@ -18,14 +18,31 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
     int *start=calloc((size_t)n+2,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int));
     double *K=malloc((size_t)(nf+1)*sizeof(double)),*L=malloc((size_t)(nf+1)*sizeof(double)),*R=calloc((size_t)n,sizeof(double));
     if(!start||!inc||!K||!L||!R){free(start);free(inc);free(K);free(L);free(R);return 0;}
+    /* 2026-12-02: in parallel; the lists are sorted by edge index afterwards (= the serial fill order) */
+    #pragma omp parallel for schedule(static) if(nf>2048)
     for(int e=0;e<nf;e++){
         const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;const double d=f->distance;
         K[e]=f->area*(ed.left_z+ed.right_z)/(4*d*d);
         double q=0;for(int t=0;t<2;t++){const double u=.5*f->normal[t]-f->centroid[t]/d;q+=u*u;}
-        L[e]=sqrt(q);start[ed.i+2]++;start[ed.j+2]++;
+        L[e]=sqrt(q);
+        #pragma omp atomic
+        start[ed.i+2]++;
+        #pragma omp atomic
+        start[ed.j+2]++;
     }
     for(int i=0;i<n;i++)start[i+2]+=start[i+1];
-    for(int e=0;e<nf;e++){inc[start[g->edge[e].i+1]++]=e;inc[start[g->edge[e].j+1]++]=e;}
+    #pragma omp parallel for schedule(static) if(nf>2048)
+    for(int e=0;e<nf;e++){int p;
+        #pragma omp atomic capture
+        p=start[g->edge[e].i+1]++;
+        inc[p]=e;
+        #pragma omp atomic capture
+        p=start[g->edge[e].j+1]++;
+        inc[p]=e;}
+    #pragma omp parallel for schedule(dynamic,256) if(n>2048)
+    for(int k=0;k<n;k++){int*l=inc+start[k];const int m=start[k+1]-start[k];
+        for(int x=1;x<m;x++){const int v=l[x];int y=x-1;while(y>=0&&l[y]>v){l[y+1]=l[y];y--;}l[y+1]=v;}}
+    #pragma omp parallel for schedule(static) if(n>2048)
     for(int i=0;i<n;i++)vp_coupled_om2[i]=0;
     const double gamma=w->c.gamma;
     /* Signed coefficient of each t_g in the residual volume rate of cell k (one-sweep closure,

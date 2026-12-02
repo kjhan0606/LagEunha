@@ -133,7 +133,9 @@ static int shared_make_serial(GfsVarPressureWorkspace*w,const GfsVarPressureStat
  SH_ALLOC(kin,n);SH_ALLOC(rate,n);SH_ALLOC(lambda,n);SH_ALLOC(diag,n);SH_ALLOC(trace,n);
  SH_ALLOC(drive,n);SH_ALLOC(edge,ne);SH_ALLOC(peff,n);
  SH_ALLOC(gdot,ne+1);SH_ALLOC(sr,ne+1);SH_ALLOC(lam,ne+1);SH_ALLOC(load,n);SH_ALLOC(pair,n);SH_ALLOC(pairedge,n);
- {int nxe=0;for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
+ {int nxe=0;
+  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>2048)
+  for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
   SH_ALLOC(xedge,nxe+1);SH_ALLOC(slipz,2*ne+2);SH_ALLOC(xslipz,2*nxe+2);}
  #undef SH_ALLOC
  double h=w->face_horizon;
@@ -333,7 +335,9 @@ static int shared_make_par(GfsVarPressureWorkspace*w,const GfsVarPressureState*s
  SH_ALLOC(kin,n);SH_ALLOC(rate,n);SH_ALLOC(lambda,n);SH_ALLOC(diag,n);SH_ALLOC(trace,n);
  SH_ALLOC(drive,n);SH_ALLOC(edge,ne);SH_ALLOC(peff,n);
  SH_ALLOC(gdot,ne+1);SH_ALLOC(sr,ne+1);SH_ALLOC(lam,ne+1);SH_ALLOC(load,n);SH_ALLOC(pair,n);SH_ALLOC(pairedge,n);
- {int nxe=0;for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
+ {int nxe=0;
+  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>2048)
+  for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
   SH_ALLOC(xedge,nxe+1);SH_ALLOC(slipz,2*ne+2);SH_ALLOC(xslipz,2*nxe+2);}
  #undef SH_ALLOC
  double h=w->face_horizon;

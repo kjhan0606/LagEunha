@@ -360,7 +360,7 @@ static double vp_wave_impedance(double gamma,double pstar,double p){
  * slots that write into t, in ascending slot order = the order of the serial loops over (i, k): its own faces (role 1),
  * the face of the neighbour that points back at t (role 2), a face to its own image (role 3). Built at the start of each
  * evaluation; vp_inc_ok = 0 when a face has no unique reverse face (then the serial replays are used). */
-static long *vp_fo=NULL,*vp_io=NULL,*vp_inc=NULL;static int *vp_own=NULL;static int vp_fo_n=0;static long vp_inc_cap=0;static int vp_inc_ok=0,vp_has_ext=0,vp_inc_n=0;static const GfsFvGeometry*vp_inc_geom=NULL;
+static long *vp_fo=NULL,*vp_io=NULL,*vp_inc=NULL;static int *vp_own=NULL;static int vp_fo_n=0;static long vp_inc_cap=0;static int vp_inc_ok=0,vp_has_ext=0,vp_has_wall=0,vp_inc_n=0;static const GfsFvGeometry*vp_inc_geom=NULL;
 static int vp_incidence(GfsVarPressureWorkspace*w,const GfsVarPressureState*s){
  const int n=w->c.n;vp_inc_ok=0;
  {static int si=-1;if(si<0){const char*e=getenv("GFS_VAR_SERIAL_GATHER");si=e&&!strcmp(e,"1");}if(si||n<=2048)return 0;}
@@ -369,11 +369,11 @@ static int vp_incidence(GfsVarPressureWorkspace*w,const GfsVarPressureState*s){
  const long T=vp_fo[n];
  if(vp_inc_cap<2*T+1){free(vp_inc);free(vp_own);vp_inc=malloc((size_t)(2*T+1)*sizeof(long));vp_own=malloc((size_t)(T+1)*sizeof(int));vp_inc_cap=vp_inc&&vp_own?2*T+1:0;if(!vp_inc_cap)return 0;}
  long*rev=malloc((size_t)(T+1)*sizeof(long));int*cnt=malloc((size_t)n*sizeof(int));if(!rev||!cnt){free(rev);free(cnt);return 0;}
- int bad=0,ext=0;
- #pragma omp parallel for schedule(static) reduction(|:bad,ext)
+ int bad=0,ext=0,wall=0;
+ #pragma omp parallel for schedule(static) reduction(|:bad,ext,wall)
  for(int i=0;i<n;i++){
   const GfsFvGeometry*g=w->mesh.geometry+i;int c2=0;
-  for(int k=0;k<g->faces;k++)if(g->face[k].j>=n)ext=1;
+  for(int k=0;k<g->faces;k++){if(g->face[k].j>=n)ext=1;if(g->face[k].j<0)wall=1;}
   for(int k=0;k<g->faces;k++){
    const GfsFvNativeFace*f=g->face+k;const int j=f->j;const long sl=vp_fo[i]+k;vp_own[sl]=i;
    if(j<0||j>=n){rev[sl]=-2;continue;}
@@ -395,7 +395,7 @@ static int vp_incidence(GfsVarPressureWorkspace*w,const GfsVarPressureState*s){
   for(int k=0;k<g->faces;k++){const long sl=vp_fo[t]+k;e[m++]=(sl<<2)|(rev[sl]==-3?3:1);if(rev[sl]>=0)e[m++]=(rev[sl]<<2)|2;}
   for(int a=1;a<m;a++){const long x=e[a];int b=a-1;while(b>=0&&(e[b]>>2)>(x>>2)){e[b+1]=e[b];b--;}e[b+1]=x;}
  }
- free(rev);free(cnt);vp_has_ext=ext;vp_inc_n=n;vp_inc_geom=w->mesh.geometry;vp_inc_ok=1;return 1;
+ free(rev);free(cnt);vp_has_ext=ext;vp_has_wall=wall;vp_inc_n=n;vp_inc_geom=w->mesh.geometry;vp_inc_ok=1;return 1;
 }
 static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a,double trial_dt){
@@ -511,8 +511,12 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
  long*foff=NULL;double*pd=NULL,*pf=NULL;unsigned char*symf=NULL;
  if(rhs_par){
   foff=malloc((size_t)(n+1)*sizeof(long));
-  if(foff){foff[0]=0;for(int i=0;i<n&&rhs_par;i++){const GfsFvGeometry*g=w->mesh.geometry+i;foff[i+1]=foff[i]+g->faces;
-   for(int k=0;k<g->faces;k++)if(g->face[k].j<0||g->face[k].j>=n){rhs_par=0;break;}}}
+  if(foff){foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;
+   if(vp_inc_ok){if(vp_has_ext||vp_has_wall)rhs_par=0;}
+   else{int any=0;
+    #pragma omp parallel for schedule(static) reduction(|:any)
+    for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;for(int k=0;k<g->faces;k++)if(g->face[k].j<0||g->face[k].j>=n)any=1;}
+    if(any)rhs_par=0;}}
   else rhs_par=0;
   if(rhs_par){pd=calloc((size_t)foff[n]+1,sizeof(double));pf=calloc(10*(size_t)foff[n]+1,sizeof(double));symf=calloc((size_t)foff[n]+1,1);
    if(!pd||!pf||!symf)rhs_par=0;}

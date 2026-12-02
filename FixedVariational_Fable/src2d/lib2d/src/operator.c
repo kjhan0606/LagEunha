@@ -403,7 +403,7 @@ static int vp_sign(int bits,int axis){return bits&((1<<axis)|(1<<(axis+3)))?-1:1
  * No negative heat clipping, pair-distance smoothing or extra force exists.
  */
 /* incidence lists of the face slots (defined in face_response.inc) */
-static long *vp_fo,*vp_io,*vp_inc;static int *vp_own;static int vp_inc_ok,vp_has_ext,vp_inc_n;static const GfsFvGeometry*vp_inc_geom;
+static long *vp_fo,*vp_io,*vp_inc;static int *vp_own;static int vp_inc_ok,vp_has_ext,vp_has_wall,vp_inc_n;static const GfsFvGeometry*vp_inc_geom;
 static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a){
  int n=w->c.n,bad=0;double nu=w->re_diff;

@@ -639,12 +639,13 @@ static double gfs_variational_pressure_native(SimParameters*s){
   if(!w)MPI_Abort(MPI_COMM(s),99);
   GfsVarPressurePerformance perf0,perf1;gfs_var_pressure_performance(w,&perf0);
   long double inputE=0;
+  #pragma omp parallel for schedule(static) if(n>4096)
   for(int i=0;i<n;i++){
    b[i]=(GfsVarPressureState){{p[i].x,p[i].y},{p[i].vx,p[i].vy},p[i].mass,0,
                             p[i].weight.W,p[i].weight_thermal.V,p[i].weight_thermal.U,0};
    b[i].K=(c.gamma-1)*b[i].U*pow(b[i].V,c.gamma-1)/pow(b[i].m,c.gamma);
-   inputE+=b[i].U+.5L*b[i].m*(b[i].v[0]*b[i].v[0]+b[i].v[1]*b[i].v[1]);
   }
+  for(int i=0;i<n;i++)inputE+=b[i].U+.5L*b[i].m*(b[i].v[0]*b[i].v[0]+b[i].v[1]*b[i].v[1]);
   GfsVarPressureBoundaryAudit boundary[3]={{0}};double contact[2]={0},block_work=0;
   {int any=0;for(int i=0;i<n&&!any;i++)any=gfs_vp_prescribed_kind((long long)PINDX(p+i));
    if(any){prescribed=malloc((size_t)n);if(!prescribed)MPI_Abort(MPI_COMM(s),99);int count[3]={0};
@@ -750,7 +751,9 @@ static double gfs_variational_pressure_native(SimParameters*s){
      const int lazy=ok&&cont&&!cylinder&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl);
      if(lazy){
       long double en=0;for(int i=0;i<n;i++)en+=out[i].U+.5L*out[i].m*(out[i].v[0]*out[i].v[0]+out[i].v[1]*out[i].v[1]);
-      memcpy(rend,r1,(size_t)n*sizeof(*rend));audit[2]=audit[1];audit[2].energy=(double)en+audit[1].potential;
+      #pragma omp parallel for schedule(static) if(n>4096)
+      for(int i=0;i<n;i++)rend[i]=r1[i];
+      audit[2]=audit[1];audit[2].energy=(double)en+audit[1].potential;
      }
      fs_carry=lazy;
      if(ok&&cylinder)ok=gfs_vp_cylinder_boundary(s,w,out,gfs_rk4_context_time+H);
@@ -969,9 +972,11 @@ static double gfs_variational_pressure_native(SimParameters*s){
     free(ids);free(data);
  }
  gfs_material_mpi_bcast(out,(size_t)n*sizeof(*out));gfs_material_mpi_bcast(rend,(size_t)n*sizeof(*rend));
+ {int mbad=0;(void)gfs_vp_slip();
+ #pragma omp parallel for schedule(static) reduction(|:mbad) if(n>4096)
  for(int i=0;i<n;i++){
   if(gfs_vp_slip())p[i].mass=out[i].m;
-  if(out[i].m!=p[i].mass)MPI_Abort(MPI_COMM(s),99);
+  if(out[i].m!=p[i].mass){mbad=1;continue;}
   p[i].x=out[i].x[0];p[i].y=out[i].x[1];p[i].vx=out[i].v[0];p[i].vy=out[i].v[1];
   p[i].ax=rend[i].force[0]/p[i].mass;p[i].ay=rend[i].force[1]/p[i].mass;
   p[i].weight.W=out[i].W;p[i].weight.pi=0;
@@ -982,6 +987,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
   p[i].pressure=(float)out[i].P;p[i].csound=(float)sqrt(c.gamma*out[i].P*out[i].V/out[i].m);
   p[i].avgNeighboringPressure=p[i].pressure;p[i].stress.K=out[i].K;p[i].stress.dK=rend[i].Kdot;
  }
+ if(mbad)MPI_Abort(MPI_COMM(s),99);}
  /* Existing device geometry is stale after this CPU variational step. */
  gpu_get_context()->tess_faces_on_device=0;
  gfs_var_bound_mask(NULL);gfs_vp_stage_skip=NULL;free(prescribed);
