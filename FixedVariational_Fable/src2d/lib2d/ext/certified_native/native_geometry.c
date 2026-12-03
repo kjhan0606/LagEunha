@@ -99,6 +99,46 @@ static int fv_intervals(GfsFvMesh *m){
  * exists to enlarge the search; with the switch an empty start box moves on to the next R. The acceptance test of each R
  * (omitted neighbours cannot cut the cell) is unchanged. */
 static int fv_search_expand(void){static int v=-1;if(v<0){const char*e=getenv("GFS_FV_CELL_SEARCH_EXPAND");v=!(e&&!strcmp(e,"0"));}return v;}   /* default on since 2026-11-28 (approved) */
+/* GFS_FV_CELL_SEARCH_LOCALW=1: weight bound by distance, the same rule as g3_block_complete of the 3D solver. A generator
+ * j at distance d can cut a cell of radius r only if d < r+sqrt(r^2+W_j-W_i). The block of radius R (in link boxes) is
+ * complete when this fails for every generator outside it. fv_boxw[k-1][box] is the largest weight within k boxes
+ * (k = 1..3) of a box; generators of ring k lie at least (k-1) box widths away; the global maximum is used beyond ring 3.
+ * Set by the caller for the mesh being built (NULL: the global maximum alone, as before). */
+static const double *fv_boxw=NULL;static long fv_boxw_total=0;
+static int fv_localw_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_FV_CELL_SEARCH_LOCALW");v=e&&!strcmp(e,"1");}return v;}
+static double *fv_boxw_build(const GfsFvMesh *m,const int nc[3],const int *head,const int *next){
+    const int dim=m->dim;const long total=(long)nc[0]*nc[1]*nc[2];
+    double *out=fv_memory(NULL,3*(size_t)total*sizeof(double)),*base=fv_memory(NULL,2*(size_t)total*sizeof(double)),*tmp=base+total;
+    for(long c=0;c<total;c++){double mx=-HUGE_VAL;for(int j=head[c];j>=0;j=next[j])if(m->cell[j].W>mx)mx=m->cell[j].W;base[c]=mx;}
+    const long str[3]={1,nc[0],(long)nc[0]*nc[1]};
+    for(int k=0;k<3;k++){
+        const double *src=k?out+(k-1)*total:base;double *dst=out+k*total;
+        memcpy(dst,src,(size_t)total*sizeof(double));
+        for(int a=0;a<dim;a++){
+            memcpy(tmp,dst,(size_t)total*sizeof(double));
+            for(long c=0;c<total;c++){
+                const int ia=(int)((c/str[a])%nc[a]);double mx=tmp[c];
+                for(int sg=-1;sg<=1;sg+=2){
+                    int ja=ia+sg;
+                    if(m->bc[a]==GFS_FV_PERIODIC)ja=(ja+nc[a])%nc[a];
+                    else if(ja<0||ja>=nc[a])continue;      /* images mirror boxes already inside the range */
+                    const double v=tmp[c+(long)(ja-ia)*str[a]];if(v>mx)mx=v;
+                }
+                dst[c]=mx;
+            }
+        }
+    }
+    free(base);return out;
+}
+static int fv_block_complete(long box,double Wi,double r,int R,double cwmin,double Wmax){
+    if(!fv_boxw)return !(r+sqrt(r*r+fmax(0,Wmax-Wi))>R*cwmin);
+    for(int k=R+1;k<=3;k++){
+        const double mx=fv_boxw[(k-1)*fv_boxw_total+box];
+        if(r+sqrt(r*r+fmax(0,mx-Wi))>(k-1)*cwmin)return 0;
+    }
+    const int K=R>3?R:3;
+    return !(r+sqrt(r*r+fmax(0,Wmax-Wi))>K*cwmin);
+}
 /* Candidate search for a cell whose bounding sphere holds many generators (GFS_FV_CELL_SEARCH_BALL=1); the same
  * method as g3_ball_gather of the 3D solver. A generator j can cut a cell only if it lies inside the power ball of
  * one of the cell's vertices v, |x_j-v|^2-W_j < |v|^2-W_i. The vertices come from a provisional cell built from
@@ -267,7 +307,7 @@ static int fv_native_cell(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],
          * |x|<=radius their radical half-space cannot cut this cell if
          * d>radius+sqrt(radius^2+max(Wmax-Wi,0)). Gauge invariant. */
         double radius=sqrt(radius2),needed=radius+sqrt(radius2+fmax(0,Wmax-m->cell[i].W));
-        if(bad||needed>R*cwmin){
+        if(bad||!fv_block_complete(((long)ci[2]*nc[1]+ci[1])*nc[0]+ci[0],m->cell[i].W,radius,R,cwmin,Wmax)){
             if(R>=2&&fv_ball_on()){int nr=bad?2*R:(int)ceil(needed/cwmin);if(nr>Rlimit)nr=Rlimit;if(nr>R+1)R=nr-1;}   /* jump to the needed block */
             continue;
         }
@@ -350,6 +390,7 @@ static int geometry_export(GfsFvMesh *m,PolygonExport *export){
             int b=(c[2]*nc[1]+c[1])*nc[0]+c[0];next[i]=head[b];head[b]=i;Wmax=fmax(Wmax,m->cell[i].W);
         }
         int maximum=0,certified=0;
+        double *boxw=fv_localw_on()?fv_boxw_build(m,nc,head,next):NULL;fv_boxw=boxw;fv_boxw_total=total;
 #pragma omp parallel if(n>1024) reduction(max:bad,maximum) reduction(+:certified)
         {
             NativeWork w={0};
@@ -362,6 +403,7 @@ static int geometry_export(GfsFvMesh *m,PolygonExport *export){
             }
             free(w.p2);free(w.s2);free(w.corner);free(w.p3);free(w.s3);free(w.polygon);free(w.vertex);free(w.parent);free(w.mirror);free(w.work);free(w.rel);free(w.used);free(w.ball);
         }
+        fv_boxw=NULL;free(boxw);
         if(getenv("LAG_FACE_COUNTS"))fprintf(stderr,"[previous faces] certified=%d native=%d\n",certified,n-certified);
         if(maximum>m->maximum_candidates)m->maximum_candidates=maximum;
         free(head);free(next);free(x);

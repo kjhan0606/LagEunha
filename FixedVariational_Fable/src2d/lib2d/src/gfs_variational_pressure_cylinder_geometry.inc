@@ -170,6 +170,7 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
   m.cell[j].W=a>=0?W[a]:w->sites[j].W;Wmax=fmax(Wmax,m.cell[j].W);
  }
  if(!w->mesh.geometry)w->mesh.geometry=calloc(n,sizeof(*w->mesh.geometry));m.geometry=w->mesh.geometry;
+ double*boxw=fv_localw_on()?fv_boxw_build(&m,nc,head,next):NULL;fv_boxw=boxw;fv_boxw_total=grid->total;   /* distance-resolved weight bound */
 #pragma omp parallel if(n>1024) reduction(max:bad,maximum)
  {
   NativeWork*work=grid->work+omp_get_thread_num();
@@ -211,5 +212,6 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
    }
   }
  }
+ fv_boxw=NULL;free(boxw);
  return bad;
 }

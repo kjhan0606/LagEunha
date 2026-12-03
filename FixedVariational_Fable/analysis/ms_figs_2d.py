@@ -5,7 +5,7 @@ both operators; Kepler: t = 0 added, colour table of the Riemann disk figure). R
 
   ms_figs_2d.py <out_dir> [gresho kh khre rt cyl sedov noh kepler three_d]
 
-Variational runs: the default-configuration runs (runs/kg_*; KH Re=1e5 128x256: runs/khre128_v169_t10.0)."""
+Variational runs: the default-configuration runs (runs/kg_*; KH Re=1e5 128x256: runs/khre128_v174_t10.0)."""
 import sys, os, glob, json, math
 from pathlib import Path
 import numpy as np
@@ -92,7 +92,7 @@ def kh():
 # ---------------------------------------------------------------- KH Re=1e5 t=10 (old Fig. 9: tracer panel -> variational density)
 def khre():
     ref = np.load(DATA/'kh_re1e5_t10_20261115/fields_512.npz')['field'][:, :, 0]
-    var = kh_raster(at(os.environ.get('KHRE_RUN', 'khre128_v169_t10.0'), 10.0))      # KHRE_RUN: layout previews with another run
+    var = kh_raster(at(os.environ.get('KHRE_RUN', 'khre128_v174_t10.0'), 10.0))      # KHRE_RUN: layout previews with another run
     w = 1.3; h = 2*w; fig = plt.figure(figsize=(COL, h+1.08)); ax = row_axes(fig, 2, .45, .9, w, h)
     for j, (q, m, name) in enumerate(zip(ax, (ref, var), ('DR', 'DV'))):
         im = q.imshow(m, origin='lower', extent=(0, 1, 0, 2), cmap='viridis', vmin=1, vmax=2, interpolation='nearest', aspect='equal')

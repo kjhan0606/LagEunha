@@ -136,7 +136,7 @@ def plot(res, out):
             if v['drho'] != dr:
                 continue
             r = np.array([(q[0], q[1]) for q in v['rows']]); ls = ours_ls[k % 4]; k += 1
-            ath = v.get('code') == 'athena'; col = 'c' if ath else 'm'; tag = ' (Athena++, run here)' if ath else ' (this work)'
+            ath = v.get('code') == 'athena'; col = 'c' if ath else ('#0072B2' if lab.startswith('DR') else 'm'); tag = ' (Athena++, run here)' if ath else ' (this work)'
             ax[0, j].plot(r[:, 0], r[:, 1], ls, color=col, lw=2.2, label=lab+tag)
             if dr == 1:                                   # their Fig. 11 lower panel: S - S_D4096 along the curve
                 m = r[:, 0] <= rp[-1, 0]
