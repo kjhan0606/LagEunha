@@ -350,8 +350,10 @@ static double work(Suite *s,double left0,double right0){
  * any of these variables runs the adopted algorithm in one dimension. A variable that is set wins: an earlier configuration is
  * reproduced by setting its switches explicitly (for example GFS_VAR_BLOCK_REGION=0, GFS_VAR_METRIC_SPLIT=0,
  * GFS_VAR_BLOCK_KDK=0). GFS_VAR_ARCHIVED_DEFAULTS=1 installs nothing (the archived behaviour of unset switches).
- * The same three new switches and values in the 1D, 2D and 3D codes; the head-on repulsion (GFS_VAR_AV_SQUEEZE) is
- * not part of the default. */
+ * The same three new switches and values in the 1D, 2D and 3D codes. Since 2026-12-03 (user: adopted) the head-on
+ * repulsion GFS_VAR_AV_SQUEEZE=2 is part of the default in the three codes, and so is the vertex-ball candidate search
+ * of the cell construction in 2D and 3D (with the distance-resolved weight bound in 3D); the search does not change
+ * the cells beyond round-off. */
 static void gfs_var_adopted_defaults(void){
  static int done=0;if(done)return;done=1;
  const char*a=getenv("GFS_VAR_ARCHIVED_DEFAULTS");if(a&&!strcmp(a,"1"))return;
@@ -361,7 +363,7 @@ static void gfs_var_adopted_defaults(void){
   {"GFS_VAR_AV_FIT","1"},{"GFS_VAR_WEIGHT_PAIR_IMPEDANCE","1"},{"GFS_VAR_WEIGHT_LOCAL","8"},
   {"GFS_VAR_AV_NATIVE_FLOOR","0"},{"GFS_VAR_BOUND_COUPLED","1"},{"GFS_VAR_NO_CFL_RETRY","1"},
   {"GFS_VAR_PAIR_BLOCK","1"},{"GFS_VAR_WALL_APPROACH","0"},
-  {"GFS_VAR_METRIC_SPLIT","2"},{"GFS_VAR_BLOCK_KDK","6"},{"GFS_VAR_BLOCK_REGION","3"},{"GFS_VAR_BLOCK_REJECT","1"},{"GFS_VAR_KIN_GEOM","1"}};
+  {"GFS_VAR_METRIC_SPLIT","2"},{"GFS_VAR_BLOCK_KDK","6"},{"GFS_VAR_BLOCK_REGION","3"},{"GFS_VAR_BLOCK_REJECT","1"},{"GFS_VAR_KIN_GEOM","1"},{"GFS_VAR_AV_SQUEEZE","2"}};
  for(size_t q=0;q<sizeof(kv)/sizeof(kv[0]);q++)setenv(kv[q][0],kv[q][1],0);
 }
 int main(int argc,char **argv){

@@ -1719,3 +1719,38 @@ v8sym local stopped (strict check had no roundoff tolerance); local run runs/sed
 [2026-12-03 18:36] cd72h BIN_RADIUS=1: Sedov 123 s (128), Noh 179 s; scores unchanged (Sedov L1 0.2201, Noh 0.1774). The link-cell width was not the reason for block radius 2 in Sedov: the completeness bound r+sqrt(r^2+Wmax-W_i) uses the GLOBAL maximum weight (5.6e-4, sqrt = 1.5 h, set by the blast), so every cell of the mesh searches 125 boxes. cd72i (backup exam3d_gfs.c.cd72h): LAG3D_TESS_LOCALW=1 = the same bound with the largest weight within 1, 2, 3 link boxes for the rings at distance >= 1, 2 box widths and the global maximum beyond 3 (exact, no parameter)
 [2026-12-03 18:38] ball3di sedov3d (LOCALW=1 BIN_RADIUS=0): rc=0 wall=126 s, 16 threads; last snapshot identical to tdiag/time run: NO
 [2026-12-03 18:41] ball3di noh3d (LOCALW=1 BIN_RADIUS=0): rc=0 wall=189 s, 16 threads; last snapshot identical to tdiag/time run: NO
+[2026-12-03 18:43] cd72i LOCALW=1: 3D Sedov 126 s (128), block radius mean 2.00 -> 1.06, whole tessellation 0.78 -> 0.45 s, tessellation total 42 s of 126 s (patch calls 29 s unchanged), L1 0.2201 unchanged; Noh 189 s (175-189 s between repeats of equal settings: timing noise ~5%), L1 0.1774. BIN_RADIUS removed (no effect) -> solver_cd72j = ball search + LOCALW switches + chunked nearest search. CODE PUSHED TO GITHUB branch fable/dynamic-variational-20261203: 6fb3791
+[2026-12-03 18:44] START 2D regression of the ball search (bl2d.sh, v173 + GFS_FV_CELL_SEARCH_BALL=1, default physics, against kg_<fam>): noh 41-44, sedov2d 45,46,48,49, gresho 50-53, rp3 54-57, rp12 58-60,62, khi 63-70, rt 71-77,79, cyl 96-103, kepler 120-127 (login cores, nohup)
+[2026-12-03 18:44] bl2d noh: rc=1 wall=0 s, cores 41-44
+[2026-12-03 18:44] bl2d gresho: rc=1 wall=0 s, cores 50-53
+[2026-12-03 18:44] bl2d sedov2d: rc=1 wall=0 s, cores 45,46,48,49
+[2026-12-03 18:44] NOTE: runs/bl_noh, bl_sedov2d, bl_gresho already existed from 2026-11-30 (another test); run2d refused to overwrite them, nothing was lost. The ball-search regression of those three families runs as cs_<fam> (cs2d.sh); the other six families run as bl_<fam> (new directories of today)
+[2026-12-03 18:45] cs2d noh: rc=0 wall=19 s, cores 41-44
+[2026-12-03 18:45] cs2d sedov2d: rc=0 wall=44 s, cores 45,46,48,49
+[2026-12-03 18:53] bl2d rp12: rc=0 wall=555 s, cores 58-60,62
+[2026-12-03 18:54] adopt3d_check sedov3d cd73a: rc=0 wall=139 s
+[2026-12-03 18:56] stopped my bl2d regression (ball search without squeeze; PIDs verified by NEW=bl_* in the environment and the bl2d.sh command line): superseded by the adopted-default regression below. Finished parts: cs_noh, cs_sedov2d, bl_rp12
+[2026-12-03 18:56] ADOPTED (user 2026-12-03: '1. 새 탐색을 기본값으로 2. 채택'): GFS_VAR_AV_SQUEEZE=2 in the defaults tables of 1D/2D/3D; GFS_FV_CELL_SEARCH_BALL=1 (2D) and LAG3D_TESS_BALL=1, LAG3D_TESS_LOCALW=1 (3D) in the defaults tables (backups *.before_sq_default). Builds 1D p38, 2D v174, 3D solver_cd73a. Checks: 1D p38 without switches = A_P37SQ2 bit-identical in all 9 cases; 2D Noh v174 without switches = v173 with both switches in every physical field (the output differs only in a header word and a per-cell pointer field, which also differ between two runs of one binary); short runs repeat bit-identically. START adopted-default regression ad2d.sh (v174, no switches): noh 41-44, sedov2d 45,46,48,49, gresho 50-53, rp3 54-57, rp12 58-60,62, khi 63-70, rt 71-77,79, cyl 96-103, kepler 120-127
+[2026-12-03 18:56] ad2d noh: rc=0 wall=28 s, cores 41-44
+[2026-12-03 18:56] adopt3d_check sedov3d cd72j: rc=0 wall=140 s
+[2026-12-03 18:56] adopt3d_check: cd73a default vs cd72j+switches last snapshot bit-identical
+[2026-12-03 18:57] ad2d sedov2d: rc=0 wall=68 s, cores 45,46,48,49
+[2026-12-03 18:58] kh256_lec_d1: he_kh256_re1e5_t9.5 done
+[2026-12-03 19:00] adopted-default 3D Noh (solver_cd73a, no switches): rc=0 wall=215 s, 80 macro steps, 16 threads
+[2026-12-03 19:01] adopted-default checks: 3D Sedov cd73a without switches = cd72j with the three switches, bit-identical; L1 0.2170, peak 1.800, 22 macro steps (139 s on a loaded node). 3D Noh cd73a 80 steps, L1 0.1774 (215 s, loaded node). 2D ad_noh 6.37 % and ad_sedov2d 2.231/2.737 % = the sq_ values
+[2026-12-03 19:06] ad2d rp12: rc=0 wall=617 s, cores 58-60,62
+[2026-12-03 19:06] cs2d gresho: rc=0 wall=1321 s, cores 50-53
+[2026-12-03 19:13] ad2d rp3: rc=0 wall=1045 s, cores 54-57
+[2026-12-03 19:15] ad2d gresho started on 50-53 (its waiter had matched its own command line and never ended; the waiter was killed by PID after checking its command line)
+[2026-12-03 19:16] adopted-default regression so far: ad_rp12 0.527 % = sq; ad_rp3 (t=0.1) see above = sq; ad_noh 6.37 %, ad_sedov2d 2.231/2.737 % = sq
+[2026-12-03 19:37] lec_chain d0_n512: lec_d0_n512_t1.5 done
+[2026-12-03 19:40] ad2d kepler: rc=0 wall=2665 s, cores 120-127
+[2026-12-03 19:41] ad2d gresho: rc=0 wall=1541 s, cores 50-53
+[2026-12-03 19:41] khre128_v169: done to t=10, wall 14229 s
+[2026-12-03 19:42] adopted-default regression: ad_gresho velocity L1 at t=.6/1.2/1.8/2.4/3 1.549/2.390/3.124/4.078/5.210 % (= sq), ad_kepler L1(v) at 20pi 8.959e-7, max |W|/h^2 1.573 (= sq). Still running: ad_khi, ad_rt, ad_cyl
+[2026-12-03 19:42] start runs/khre128_v174.sh (KH 128x256 Re=1e5 with the adopted default v174, cores 80-87, to t=10; the v169 run took 14229 s) for the manuscript figure
+[2026-12-03 19:43] manuscript KH Re=1e5 figure replaced (local, not pushed): left DR, right DV density at t=10 from runs/khre128_v169_t10.0 (previous default v169, no head-on repulsion; rerun with v174 in progress); caption and two paragraphs adjusted; DV tracer drift 3.6e-17, c in [5.52e-9, 1-4.24e-9], density 0.9688-2.0498; backups main.tex.before_fig6_20261203, figs_before_fig6_20261203/
+[2026-12-03 19:45] stack samples 3D Sedov, adopted default cd73a (720 thread-samples): tessellation 37 %, threads idle at barriers 25 % (spread over many short parallel loops of the patch evaluations, no single serial section), coupled_frequency 11 %, shared_make 6 %, shared_block_heat 3 %, rest < 3 % each. Next: actual CPU time (user+sys) with passive waiting, since wall x threads counts the idle threads
+[2026-12-03 19:47] ad2d khi: rc=0 wall=3090 s, cores 63-70
+[2026-12-03 19:47] 3D Sedov cd73a with OMP_WAIT_POLICY=passive (runs/cpu_sedov3d_cd73a): wall 118.8 s, CPU user+sys 1424 s for 22 macro steps of 262144 generators = 247 us of real CPU time per generator per macro step (wall x 16 threads = 329 us); same snapshot as the default run. Evaluations per macro step ~2.6 whole-mesh equivalents (32 ticks on a patch of ~12800 slots), so ~95 us of CPU per cell evaluation
+[2026-12-03 19:48] adopted-default regression: ad_khi (3090 s on 8 loaded cores) density L1 vs Riemann at t=2.4/2.5 2.710/3.533 % (sq 2.681/3.504, kg 2.755/3.566), density max 2.09: round-off differences of the cell search grow in the nonlinear phase; same level. Still running: ad_rt, ad_cyl, khre128_v174

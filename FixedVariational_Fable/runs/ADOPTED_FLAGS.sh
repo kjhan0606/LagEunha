@@ -3,7 +3,11 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p37; ADOPTED_2D=v169; ADOPTED_3D=solver_cd71a
+ADOPTED_1D=p38; ADOPTED_2D=v174; ADOPTED_3D=solver_cd73a
+# 2026-12-03 (user: "1. 새 탐색을 기본값으로 2. 채택"): GFS_VAR_AV_SQUEEZE=2 (head-on repulsion, locally implicit) in the 1D, 2D and 3D
+# defaults tables; vertex-ball candidate search of the cell construction in the defaults tables: GFS_FV_CELL_SEARCH_BALL=1 (2D),
+# LAG3D_TESS_BALL=1 and LAG3D_TESS_LOCALW=1 (3D; distance-resolved weight bound of the search block). The search changes the
+# cells only at round-off. Previous builds: 1D p37, 2D v169, 3D solver_cd71a (set the switches to 0 to reproduce them).
 # 2026-12-03: v169 = v161 and cd71a = cd68a in physics (bitwise in tests); OpenMP gathers that keep the serial summation order.
 # 2026-12-02 (user: "채택"): GFS_VAR_HEAT_EXACT=1 in the 2D and 3D defaults tables: the slip heat is defined as the slip work l.y
 # (non-negative sweep terms scaled to it; defects above 1e-6 still fail). 1D computes its slip heat per edge and has no such identity.
