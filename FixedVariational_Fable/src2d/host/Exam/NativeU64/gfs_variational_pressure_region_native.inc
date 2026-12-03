@@ -9,6 +9,11 @@ extern int gfs_var_pressure_region(GfsVarPressureWorkspace*,int,const GfsVarPres
 extern int gfs_var_neighbors(const GfsVarPressureWorkspace*,int,int,int*,double(*)[2]);
 extern int gfs_var_cell_bounds_set(const GfsVarPressureWorkspace*,const double*);
 extern void gfs_var_face_horizon(GfsVarPressureWorkspace*,double);
+extern void gfs_var_pressure_region_solid(GfsVarPressureWorkspace*,int);
+/* 2026-12-04 (GFS_VAR_BLOCK_SOLID=1): the whole mesh has the solid body and the patch may touch it. A wall face has no
+ * neighbour to walk to; the patch operator clips its cells by the solid as the whole-mesh operator does. Exterior
+ * slots of the whole mesh (inflow / outflow samples) still forbid a patch. */
+static int gfs_vp_region_solid=0;
 typedef struct {
  int nr,nt,cap;                       /* material slots, all slots */
  int *cell;                           /* global cell of each slot */
@@ -50,7 +55,7 @@ static long gfs_vp_region_count_serial(const GfsVarPressureWorkspace*wg,int n,co
   const int i=queue[q];if(skip&&skip[i])return -1;      /* a prescribed cell: no patch there (as a wall) */
   if(depth[i]<=rings)nm++;if(depth[i]>=rings+2)continue;
   const int nf=gfs_var_neighbors(wg,i,64,fj,fr);if(nf<0||nf>64)return -1;
-  for(int k=0;k<nf;k++){const int j=fj[k];if(j<0||j>=n)return -1;if(depth[j]<0){depth[j]=depth[i]+1;queue[nq++]=j;}}
+  for(int k=0;k<nf;k++){const int j=fj[k];if(j<0&&gfs_vp_region_solid)continue;if(j<0||j>=n)return -1;if(depth[j]<0){depth[j]=depth[i]+1;queue[nq++]=j;}}
  }
  return nm;
 }
@@ -83,7 +88,7 @@ static long gfs_vp_region_count(const GfsVarPressureWorkspace*wg,int n,const uns
   if(v<=rings)nm++;
   if(v<=rings+1){int fj[64];double fr[64][2];const int nf=gfs_var_neighbors(wg,i,64,fj,fr);
    if(nf<0||nf>64){bad=1;continue;}
-   for(int k=0;k<nf;k++)if(fj[k]<0||fj[k]>=n){bad=1;break;}}
+   for(int k=0;k<nf;k++)if(fj[k]>=n||(fj[k]<0&&!gfs_vp_region_solid)){bad=1;break;}}
  }
  return bad?-1:nm;
 }
@@ -102,7 +107,7 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
   if(R->depth[q]>=rings)continue;
   const int i=R->cell[q];const int nf=gfs_var_neighbors(wg,i,64,fj,fr);if(nf<0||nf>64){gfs_vp_region_why=4;return 0;}
   for(int k=0;k<nf;k++){
-   const int j=fj[k];if(j<0||j>=n){gfs_vp_region_why=5;return 0;}        /* walls / exterior slots of the whole mesh: not supported in a patch */
+   const int j=fj[k];if(j<0&&gfs_vp_region_solid)continue;if(j<0||j>=n){gfs_vp_region_why=5;return 0;}        /* walls / exterior slots of the whole mesh: not supported in a patch */
    if(R->slot[j]>=0)continue;
    const double ox=x[i].x[0]+R->off[q][0]+fr[k][0]-x[j].x[0],oy=x[i].x[1]+R->off[q][1]+fr[k][1]-x[j].x[1];
    R->slot[j]=gfs_vp_region_push(R,j,R->depth[q]+1,-1,c->L[0]*round(ox/c->L[0]),c->L[1]*round(oy/c->L[1]));
@@ -119,7 +124,7 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
   if(q>=R->nr&&(R->alias[q]>=0||dq>=rings+2))continue;
   const int i=R->cell[q];const int nf=gfs_var_neighbors(wg,i,64,fj,fr);if(nf<0||nf>64){free(first);free(next);{gfs_vp_region_why=9;return 0;}}
   for(int k=0;k<nf;k++){
-   const int j=fj[k];if(j<0||j>=n){free(first);free(next);{gfs_vp_region_why=10;return 0;}}
+   const int j=fj[k];if(j<0&&gfs_vp_region_solid)continue;if(j<0||j>=n){free(first);free(next);{gfs_vp_region_why=10;return 0;}}
    double ox=x[i].x[0]+R->off[q][0]+fr[k][0]-x[j].x[0],oy=x[i].x[1]+R->off[q][1]+fr[k][1]-x[j].x[1];
    ox=c->L[0]*round(ox/c->L[0]);oy=c->L[1]*round(oy/c->L[1]);
    const int sj=R->slot[j];
@@ -133,6 +138,8 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
  }
  #undef REGION_NEXT_GROW
  free(first);free(next);
+ /* the clip by the solid works on absolute positions: no slot that is a periodic image may belong to a cell at the solid */
+ if(gfs_vp_region_solid)for(int q=0;q<R->nt;q++)if((R->off[q][0]!=0||R->off[q][1]!=0)&&fabs(x[R->cell[q]].x[0]-2.5)<1&&fabs(x[R->cell[q]].x[1]-2.)<1){gfs_vp_region_why=13;return 0;}
  R->sites=malloc((size_t)R->nt*sizeof(*R->sites));R->s=malloc((size_t)R->nr*sizeof(*R->s));R->r=malloc((size_t)R->nr*sizeof(*R->r));
  if(!R->sites||!R->s||!R->r||R->nr<2||R->nt<=R->nr){gfs_vp_region_why=12;return 0;}
  GfsVarPressureConfig cr=*c;cr.n=R->nr;cr.bc[0]=cr.bc[1]=2;cr.gravity[0]=cr.gravity[1]=0;
@@ -160,6 +167,7 @@ static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,Gfs
  }
  for(int q=0;q<R->nr;q++)R->s[q]=R->sites[q];
  if(!gfs_var_pressure_region(R->w,R->nt,R->sites,R->alias,R->h))return 0;
+ gfs_var_pressure_region_solid(R->w,gfs_vp_region_solid);
  gfs_var_face_horizon(R->w,horizon);
  const int ok=gfs_var_pressure_evaluate(R->w,R->s,R->r,&R->audit);
  if(ok)for(int q=0;q<R->nr;q++){const int i=R->cell[q];const double x0=cur[i].x[0],x1=cur[i].x[1];cur[i]=R->s[q];cur[i].x[0]=x0;cur[i].x[1]=x1;}

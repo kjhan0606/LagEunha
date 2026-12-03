@@ -35,6 +35,9 @@ int gfs_var_pressure_region(GfsVarPressureWorkspace*w,int nt,const GfsVarPressur
  if(!gfs_var_pressure_cylinder(w,nt,sites,alias,h))return 0;
  w->noclip=1;return 1;
 }
+/* 2026-12-04: a patch of a mesh that has the solid body. The slots keep the absolute positions of their cells, so the
+ * same clip gives the patch cells the wall faces they have in the whole mesh; the patch stays an open system. */
+void gfs_var_pressure_region_solid(GfsVarPressureWorkspace*w,int on){if(w)w->region_solid=on!=0;}
 /* faces of cell i of the last geometry: neighbour index (<0 wall, >=n exterior slot) and separation vector */
 int gfs_var_neighbors(const GfsVarPressureWorkspace*w,int i,int cap,int*j,double(*r)[2]){
  if(!w||!w->mesh.geometry||i<0||i>=w->c.n)return -1;
@@ -195,7 +198,7 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
     w->cap[i]=w->c.pair_limit*nearest*nearest;w->near[i]=f->j;w->mirror[i]=0;
     for(int d=0;d<2;d++)w->cx[i][d]=2*w->c.pair_limit*f->r[d];
    }
-   if(!w->noclip&&vp_cylinder_clip(w,i)){
+   if((!w->noclip||w->region_solid)&&vp_cylinder_clip(w,i)){
     #pragma omp critical
     fprintf(stderr,"[cylinder geometry] clip of cell %d at (%.9g,%.9g) failed: reason %d value %.6g\n",i,m.cell[i].q[0],m.cell[i].q[1],vp_clip_reason,vp_clip_value);
     bad=1;continue;}
@@ -208,7 +211,7 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
      if(f->mirror)bad=1;
      if(j>=n&&w->alias[j]>=0)f->j=w->alias[j];
     }
-    if(vp_box_clip(w,i)||(!w->noclip&&vp_cylinder_clip(w,i)))bad=1;
+    if(vp_box_clip(w,i)||((!w->noclip||w->region_solid)&&vp_cylinder_clip(w,i)))bad=1;
    }
   }
  }

@@ -78,6 +78,7 @@ struct GfsVarPressureWorkspace {
  int box_limit,box_active,*trow,*tcol;double*tcoef,*ns_mem;
  int cylinder,nt; GfsVarPressureState *sites; int *alias;
  int noclip;   /* region mode: exterior samples without the solid body (patch of a larger mesh) */
+ int region_solid;   /* region mode of a mesh with the solid body: the cells of the patch are clipped by it as in the whole mesh */
  VpCylinderGrid cylinder_grid; void *box_gpu;
  GfsVarPressureBoundaryAudit boundary;
  double (*velocity_gradient)[3][3];

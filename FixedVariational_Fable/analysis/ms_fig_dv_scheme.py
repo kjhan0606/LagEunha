@@ -45,7 +45,7 @@ def panel_a(ax):
                                    (.54, .95, CJ, r'$\bar u_f+\dfrac{J_{if}}{Z_i+Z_j}$   contact')):
         q = f0+frac*(f1-f0); arrow(ax, q, q+length*n, col, 1.1)
         T(q+length*n, lab, 3, -3, color=col, fontsize=7.5)
-    ax.text(.5, .0, 'One weight per cell cannot give every face\nits contact speed. The slip heats the two cells.',
+    ax.text(.5, .0, 'One power weight per cell cannot give every face\nits contact speed. The slip heats the two cells.',
             transform=ax.transAxes, ha='center', va='top', fontsize=7, color='.25')
     ax.set_xlim(-2.4, 3.5); ax.set_ylim(-1.7, 1.6)
     ax.text(0, 1.02, '(a)', transform=ax.transAxes, ha='left', va='bottom', fontsize=9)
@@ -69,13 +69,13 @@ def panel_b(ax):
     x0, wl = .0, .215; xc = (.225, .485, .745); wc = .25; hh = .075; hr = .18; gap = .012
     yh = .73
     ax.text(x0+wl/2, yh+hh/2, 'contribution to', ha='center', va='center', fontsize=6.5, color='.3', style='italic')
-    for x, s in zip(xc, (rf'momentum  $m_i\dot{{{BV}{{v}}}}_i$', r'thermal energy  $\dot U_i$', r'weight  $\dot W_i$')):
+    for x, s in zip(xc, (rf'momentum  $m_i\dot{{{BV}{{v}}}}_i$', r'thermal energy  $\dot U_i$', r'power weight  $\dot W_i$')):
         cell(ax, x, yh, wc, hh, s, g, '.35', size=7)
     arrow(ax, (.5, y0-.004), (.5, yh+hh+.006), '.3', .8, 6)
     rows = (('pressure force\n(Section 3.1)', CP, '#e9f2f8',
              (rf'$\sum_c P_c\,\partial V_c/\partial{BV}{{x}}_i$' '\n' r'mean face pressure' '\n' rf'$+$ term $\propto J_{{if}}({BV}{{c}}_f-{BV}{{m}}_f)$',
               r'work of the faces' '\n' r'against the pressure', None)),
-            ('weight rates\n(Section 3.2)', CW, '#fbeee4',
+            ('power-weight\nrates\n(Section 3.2)', CW, '#fbeee4',
              ('reaction on\nthe generators', r'slip heat $\geq0$',
               r'$\dot W_{\rm K}$: faces follow gas' '\n' r'$\dot W_{\rm S}$: jump $J_{if}/(Z_i+Z_j)$' '\n' r'$m=8$ local sweeps')),
             ('pair viscosity\n(Section 3.3)', CQ, '#e6f4ef',

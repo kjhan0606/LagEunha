@@ -232,7 +232,11 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   /* gravity and prescribed cells are allowed (2026-11-30): the patch operator is the hydrodynamic operator, gravity
    * stays in the drift or, if it is in the kicks, belongs to the slow part; a patch is not built where it would
    * contain a prescribed cell, a wall or an exterior slot */
-  if(rreq>=1&&Lmax>0&&!(vp>0)&&!cyl){
+  /* 2026-12-04, GFS_VAR_BLOCK_SOLID=1: a patch may contain cells at the solid body (their wall faces are part of the
+   * patch operator); without the switch a mesh with the solid body takes whole-mesh steps as before */
+  static int solid=-1;if(solid<0){const char*e=getenv("GFS_VAR_BLOCK_SOLID");solid=e&&!strcmp(e,"1");}
+  gfs_vp_region_solid=cyl&&solid;
+  if(rreq>=1&&Lmax>0&&!(vp>0)&&(!cyl||solid)){
    int *lv=malloc((size_t)n*sizeof(int)),*dq=malloc((size_t)2*n*sizeof(int));unsigned char*sd=malloc((size_t)n);
    double *sig=malloc((size_t)n*sizeof(double));
    double best=.9*N;int bj=-1;
@@ -324,6 +328,9 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   free(seed);
  }
  #define HELD(i) (patch&&held[i])
+ /* the exterior (inflow / outflow samples) touches held cells only when a patch is used: its power takes the weights
+  * of their one step H, the two whole-mesh evaluations */
+ if(cyl_work&&patch)*cyl_work=.5*H*cyl_power0;
  if(ok)for(int i=0;i<n;i++)if(lev[i]>0)nfine++;
  for(int i=0;i<n;i++){wfresh[i]=r0[i].Wdot;Wst[i]=b[i].W+(HELD(i)?.5*H:.5*hf)*r0[i].Wdot;}
  if(ok)for(int i=0;i<n;i++){
@@ -452,7 +459,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     ke+=.5*cur[i].m*(cur[i].v[0]*cur[i].v[0]+cur[i].v[1]*cur[i].v[1]);us+=cur[i].U;ws+=fabs(cur[i].W);
     if(!(sub&&held[i])){fs+=hypot(rk[i].force[0],rk[i].force[1]);es+=fabs(-cur[i].P*rk[i].Vdot+(cur[i].U/cur[i].K)*rk[i].Kdot);}}
    fprintf(stderr,"[TICK_SUM] tick %d of %d (%s): max rho %.9g at cell %d, KE %.12g, U %.12g, sum|W| %.9g, sum|F| %.9g, sum|e| %.9g\n",k,N,sub?"patch":"whole",rm,arg,ke,us,ws,fs,es);}
-  if(cyl){GfsVarPressureBoundaryAudit ba={0};gfs_var_pressure_boundary_audit(w,&ba);*cyl_work+=wk*ba.external_power;}
+  if(cyl&&!sub){GfsVarPressureBoundaryAudit ba={0};gfs_var_pressure_boundary_audit(w,&ba);*cyl_work+=(patch?.5*H:wk)*ba.external_power;}
   if(has_gravity)gfs_var_gravity_force(w,gk);
   if(skip&&!sub)for(int i=0;i<n;i++)if(skip[i]==1)wdp[i]=rk[i].Wdot*gfs_vp_ring_factor(cur+i);      /* a patch tick has no rates for prescribed cells */
   if(vp>0&&vtarget&&k<N)gfs_var_volume_projection(w,cur,vtarget,skip,vp);
