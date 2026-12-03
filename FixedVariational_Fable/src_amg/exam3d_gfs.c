@@ -287,6 +287,8 @@ typedef struct {
 	int *iwork;
 	g3face *tmpf;
 	long tmpcap;
+	double *ball;
+	long ballcap;
 } g3work;
 
 static void g3_work_init(g3work *w){
@@ -298,7 +300,7 @@ static void g3_work_init(g3work *w){
 static void g3_work_free(g3work *w){
 	free(w->cand); free(w->near); free(w->nw); free(w->cj); free(w->cmf); free(w->crel);
 	free(w->pr1); free(w->pr2); free(w->pkey);
-	free(w->vert); free(w->iwork); free(w->tmpf);
+	free(w->vert); free(w->iwork); free(w->tmpf); free(w->ball);
 	memset(w, 0, sizeof(*w));
 }
 
@@ -494,6 +496,169 @@ static void g3_capture_failed_cell(const g3work *w,long cell,const Voro3D_point 
     }
 }
 
+/* LAG3D_TESS_LOCALW=1: weight bound by distance. A generator j at distance d can cut a cell of radius r only if
+ * d < r+sqrt(r^2+W_j-W_i). The search block of radius R (in link boxes) is complete when this fails for every
+ * generator outside it. The global maximum weight makes every cell of the mesh search as far as the largest
+ * weight anywhere requires. g3_boxw[k-1][box] is the largest weight within k boxes (k = 1..3) of a box; generators
+ * of ring k lie at least (k-1) box widths away, and the global maximum is used beyond ring 3. */
+static double *g3_boxw=NULL;static long g3_boxw_nct=0;
+static int g3_localw_on(void){static int v=-1;if(v<0){const char*e=getenv("LAG3D_TESS_LOCALW");v=e&&!strcmp(e,"1");}return v;}
+static void g3_boxw_build(const g3sim *s){
+    const int n0=s->nc[0],n1=s->nc[1],n2=s->nc[2];const long nct=(long)n0*n1*n2;
+    free(g3_boxw);g3_boxw=(double*)g3_alloc(sizeof(double)*3*nct);g3_boxw_nct=nct;
+    double *base=(double*)g3_alloc(sizeof(double)*2*nct),*tmp=base+nct;
+    for(long c=0;c<nct;c++){double m=-HUGE_VAL;for(int j=s->head[c];j>=0;j=s->next[j])if(s->w2[j]>m)m=s->w2[j];base[c]=m;}
+    const int nn[3]={n0,n1,n2};const long str[3]={1,n0,(long)n0*n1};
+    for(int k=0;k<3;k++){
+        const double *src=k?g3_boxw+(k-1)*nct:base;double *dst=g3_boxw+k*nct;
+        memcpy(dst,src,sizeof(double)*nct);
+        for(int a=0;a<3;a++){                              /* one more box in each direction, axis by axis */
+            memcpy(tmp,dst,sizeof(double)*nct);
+#pragma omp parallel for schedule(static)
+            for(long c=0;c<nct;c++){
+                const int ia=(int)((c/str[a])%nn[a]);double m=tmp[c];
+                for(int sg=-1;sg<=1;sg+=2){
+                    int ja=ia+sg;
+                    if(s->bc[a]==BC_PERIODIC)ja=(ja+nn[a])%nn[a];
+                    else if(ja<0||ja>=nn[a])continue;       /* images mirror boxes already inside the range */
+                    const double v=tmp[c+(long)(ja-ia)*str[a]];if(v>m)m=v;
+                }
+                dst[c]=m;
+            }
+        }
+    }
+    free(base);
+}
+/* is the block of radius R around box ic complete for a cell of radius r and weight wi? */
+static inline int g3_block_complete(const g3sim *s,long ic,double wi,double r,int R){
+    if(!(g3_boxw&&s->material&&g3_localw_on()))
+        return !(r+sqrt(r*r+(s->material?fmax(0,s->material_wmax-wi):0))>R*s->cwmin);
+    for(int k=R+1;k<=3;k++){
+        const double m=g3_boxw[(k-1)*g3_boxw_nct+ic];
+        if(r+sqrt(r*r+fmax(0,m-wi))>(k-1)*s->cwmin)return 0;
+    }
+    const int K=R>3?R:3;
+    return !(r+sqrt(r*r+fmax(0,s->material_wmax-wi))>K*s->cwmin);
+}
+/* Candidate search for a cell whose bounding sphere holds many generators (LAG3D_TESS_BALL=1).
+ * A generator j can cut a cell only if it lies inside the power ball of one of the cell's vertices v,
+ * |x_j-v|^2-W_j < |v|^2-W_i. The vertices come from a provisional cell built from a subset of the
+ * generators (every generator of the inner (2*2+1)^3 boxes and one generator of every other box of
+ * the block), which contains the true cell. The block is then bisected; a part outside every ball is
+ * dropped as a whole, the inner boxes are always taken. The gathered list gives the same cell as the
+ * full list of the block. */
+static int g3_ball_on(void){static int v=-1;if(v<0){const char*e=getenv("LAG3D_TESS_BALL");v=e&&!strcmp(e,"1");}return v;}
+/* generators of the box at offset dl from the box of i: mode 0 all, 1 the first one, 2 those inside a ball, 3 the first one inside a ball */
+__attribute__((noinline)) static long g3_box_points(g3sim *s,long i,g3work *w,const double xi[3],const int ci[3],const int dl[3],long nc,int mode,const double *b,int nv){
+    int cc[3],mir[3],a;double sh[3];
+    for(a=0;a<3;a++){
+        int c=ci[a]+dl[a];
+        sh[a]=0;mir[a]=0;
+        if(s->bc[a]==BC_PERIODIC){
+            int wv=(c>=0)?c/s->nc[a]:-((-c+s->nc[a]-1)/s->nc[a]);
+            cc[a]=c-wv*s->nc[a];sh[a]=wv*s->L[a];
+        }else{
+            if(c<0){cc[a]=-1-c;mir[a]=1;}
+            else if(c>=s->nc[a]){cc[a]=2*s->nc[a]-1-c;mir[a]=2;}
+            else cc[a]=c;
+            if(cc[a]<0||cc[a]>=s->nc[a])return nc;
+        }
+    }
+    const int ic=(cc[2]*s->nc[1]+cc[1])*s->nc[0]+cc[0];
+    const int ident=(sh[0]==0&&sh[1]==0&&sh[2]==0&&!mir[0]&&!mir[1]&&!mir[2]);
+    const int mf=(mir[0]?1:0)|(mir[1]?2:0)|(mir[2]?4:0);
+    for(int j=s->head[ic];j>=0;j=s->next[j]){
+        double p[3]={s->x[j],s->y[j],s->z[j]};
+        if(ident&&j==i)continue;
+        for(a=0;a<3;a++){
+            p[a]+=sh[a];
+            if(mir[a]==1)p[a]=2*s->lo[a]-p[a];
+            else if(mir[a]==2)p[a]=2*s->hi[a]-p[a];
+            p[a]-=xi[a];
+        }
+        if(mode>=2){
+            int hit=0;const double wj=s->w2[j];
+            for(int k=0;k<nv&&!hit;k++){
+                const double x=p[0]-b[4*k],y=p[1]-b[4*k+1],z=p[2]-b[4*k+2];
+                if(x*x+y*y+z*z<b[4*k+3]+wj)hit=1;
+            }
+            if(!hit)continue;
+        }
+        g3_work_grow(w,nc+1);
+        Voro3D_point *q=w->cand+nc;
+        memset(q,0,sizeof(*q));
+        q->x=p[0];q->y=p[1];q->z=p[2];q->w2=s->w2[j];q->indx=(int)nc;
+        w->cj[nc]=j;w->cmf[nc]=mf;
+        w->crel[3*nc]=q->x;w->crel[3*nc+1]=q->y;w->crel[3*nc+2]=q->z;
+        nc++;
+        if(mode==1||mode==3)break;
+    }
+    return nc;
+}
+__attribute__((noinline)) static long g3_seed_gather(g3sim *s,long i,g3work *w,const double xi[3],const int ci[3],int R){
+    const int Rin=R<2?R:2,st=R>=9?3:(R>=5?2:1);long nc=0;int d[3];      /* outer boxes sampled with stride st */
+    for(d[2]=-Rin;d[2]<=Rin;d[2]++)for(d[1]=-Rin;d[1]<=Rin;d[1]++)for(d[0]=-Rin;d[0]<=Rin;d[0]++)
+        nc=g3_box_points(s,i,w,xi,ci,d,nc,0,NULL,0);
+    const int m=R/st;
+    for(int c2=-m;c2<=m;c2++)for(int c1=-m;c1<=m;c1++)for(int c0=-m;c0<=m;c0++){
+        d[0]=c0*st;d[1]=c1*st;d[2]=c2*st;
+        if(abs(d[0])<=Rin&&abs(d[1])<=Rin&&abs(d[2])<=Rin)continue;
+        nc=g3_box_points(s,i,w,xi,ci,d,nc,1,NULL,0);
+    }
+    return nc;
+}
+/* Returns the number of candidates, or -1 when the provisional cell has too few active vertices. */
+__attribute__((noinline)) static long g3_ball_gather(g3sim *s,long i,g3work *w,const double xi[3],const int ci[3],int R,int ip,int sparse){
+    int nv=0,a;
+    for(int k=0;k<ip;k++)if(w->vert[k].status==Active)nv++;
+    if(nv<4)return -1;
+    if(4L*nv>w->ballcap){w->ballcap=8L*nv+64;free(w->ball);w->ball=g3_alloc(sizeof(double)*w->ballcap);}
+    double *b=w->ball;const double wi=s->w2[i],wmax=s->material_wmax;
+    const int Rin=R<2?R:2;
+    nv=0;
+    for(int k=0;k<ip;k++)if(w->vert[k].status==Active){
+        const double x=w->vert[k].x,y=w->vert[k].y,z=w->vert[k].z,r2=x*x+y*y+z*z;
+        const double q=r2-wi+1e-9*(r2+fabs(wi)+fabs(wmax)+s->cwmin*s->cwmin);
+        /* a ball that stays inside the inner boxes, which are taken in full, needs no test */
+        if(sqrt(r2)+sqrt(fmax(0,q+wmax))<Rin*s->cwmin)continue;
+        b[4*nv]=x;b[4*nv+1]=y;b[4*nv+2]=z;b[4*nv+3]=q;nv++;
+    }
+    int st[96][6],sp=0;long nc=0;
+    for(a=0;a<3;a++){st[0][2*a]=-R;st[0][2*a+1]=R;}
+    sp=1;
+    while(sp>0){
+        int lo[3],hi[3];sp--;
+        for(a=0;a<3;a++){lo[a]=st[sp][2*a];hi[a]=st[sp][2*a+1];}
+        int touch_inner=1,inside_inner=1,single=1;
+        for(a=0;a<3;a++){
+            if(lo[a]>Rin||hi[a]<-Rin)touch_inner=0;
+            if(lo[a]<-Rin||hi[a]>Rin)inside_inner=0;
+            if(lo[a]!=hi[a])single=0;
+        }
+        if(!touch_inner){
+            double bl[3],bh[3];int hit=0;
+            for(a=0;a<3;a++){bl[a]=s->lo[a]+(ci[a]+lo[a])*s->cw[a]-xi[a];bh[a]=s->lo[a]+(ci[a]+hi[a]+1)*s->cw[a]-xi[a];}
+            for(int k=0;k<nv&&!hit;k++){
+                double d2=0;
+                for(a=0;a<3;a++){const double v=b[4*k+a],e=v<bl[a]?bl[a]-v:(v>bh[a]?v-bh[a]:0);d2+=e*e;}
+                if(d2<b[4*k+3]+wmax)hit=1;
+            }
+            if(!hit)continue;
+        }
+        if(!single){
+            int ax=0,len=hi[0]-lo[0];
+            for(a=1;a<3;a++)if(hi[a]-lo[a]>len){len=hi[a]-lo[a];ax=a;}
+            const int mid=lo[ax]+(hi[ax]-lo[ax])/2;
+            if(sp+2>96){fprintf(stderr,"[3D] ball search stack\n");exit(12);}
+            for(a=0;a<3;a++){st[sp][2*a]=lo[a];st[sp][2*a+1]=hi[a];st[sp+1][2*a]=lo[a];st[sp+1][2*a+1]=hi[a];}
+            st[sp][2*ax+1]=mid;st[sp+1][2*ax]=mid+1;sp+=2;
+            continue;
+        }
+        nc=g3_box_points(s,i,w,xi,ci,lo,nc,inside_inner?0:(sparse?3:2),b,nv);
+    }
+    return nc;
+}
+
 /* Voronoi/Laguerre cell of particle i. Faces go to the thread buffer.
  * Returns the volume (<= 0 on failure). */
 static long g3_td_nc,g3_td_R,g3_td_ncmax,g3_td_Rmax,g3_td_big,g3_td_tr0;static int g3_td_on=-1;
@@ -510,19 +675,33 @@ static double g3_tess_one(g3sim *s, long i, g3work *w, g3fbuf *tb, int tid){
 	if(s->nc[2] > Rlimit) Rlimit = s->nc[2];
 	Rlimit += 2;
 	int why = 0, attempt = 0;
+    const long icown=((long)ci[2]*s->nc[1]+ci[1])*s->nc[0]+ci[0];
     double trial_radius=s->early_planes?1.125*s->material_radius[i]:0;
     const double four_r2=4*trial_radius*trial_radius;
+    const int ball=s->material&&g3_ball_on();long ncprev=0;
 	int Rfirst=1;
 	if(trial_radius>0){
 		/* first block that can be complete for the previous cell radius (cost only) */
 		double rp=s->material_radius[i];
 		double need=(rp+sqrt(rp*rp+fmax(0,s->material_wmax-s->w2[i])))/s->cwmin;
 		if(need>1)Rfirst=need<Rlimit?(int)ceil(need):Rlimit;
+		for(int Rt=1;Rt<Rfirst&&Rt<=3;Rt++)if(g3_block_complete(s,icown,s->w2[i],rp,Rt)){Rfirst=Rt;break;}
 	}
+    if(ball&&Rfirst>2)trial_radius=0;      /* a wide cell: the ball search below replaces the trial sphere */
 	for(R = Rfirst; R <= Rlimit; R++){
 		long nc = 0; int omitted=0;
 		int d[3];
-		for(d[2]=-R; d[2]<=R; d[2]++) for(d[1]=-R; d[1]<=R; d[1]++) for(d[0]=-R; d[0]<=R; d[0]++){
+        int balled=0;
+        if(ball&&R>=3){
+            Voro3D_point c0;memset(&c0,0,sizeof(c0));c0.w2=s->w2[i];c0.indx=-1;
+            const long ns=g3_seed_gather(s,i,w,xi,ci,R);
+            const int ip0=ns>=4?g3_findvc_pruned(w,&c0,w->cand,(int)ns,2.0*R*s->cwmin):0;
+            if(ip0>0&&ip0<G3_MP){
+                const long nb=g3_ball_gather(s,i,w,xi,ci,R,ip0,0);
+                if(nb>=0){nc=nb;balled=1;trial_radius=0;}
+            }
+        }
+		if(!balled)for(d[2]=-R; d[2]<=R; d[2]++) for(d[1]=-R; d[1]<=R; d[1]++) for(d[0]=-R; d[0]<=R; d[0]++){
 			int cc[3], mir[3], skip = 0;
 			double sh[3];
 			for(a=0;a<3;a++){
@@ -569,6 +748,7 @@ static double g3_tess_one(g3sim *s, long i, g3work *w, g3fbuf *tb, int tid){
 				nc++;
 			}
 		}
+		ncprev=nc;
 		if(nc<4 && omitted){trial_radius=0;R--;continue;}
         if(nc < 4) continue;
 		/* Retry after a topology failure: Voro3D_FindVC can build a broken
@@ -608,7 +788,7 @@ static double g3_tess_one(g3sim *s, long i, g3work *w, g3fbuf *tb, int tid){
 		if(omitted && (ip<=0 || ip>=G3_MP || !g3_vertices_within(w->vert,ip,trial_radius))){
             /* A block that cannot yet hold every generator able to cut the trial
              * sphere says nothing about the trial radius: keep it and widen. */
-            if(ip>0 && ip<G3_MP && trial_radius+sqrt(trial_radius*trial_radius+fmax(0,s->material_wmax-s->w2[i]))>R*s->cwmin)continue;
+            if(ip>0 && ip<G3_MP && !g3_block_complete(s,icown,s->w2[i],trial_radius,R))continue;
             trial_radius=0;R--;continue;
         }
         if((s->unified || s->material)){
@@ -632,8 +812,15 @@ static double g3_tess_one(g3sim *s, long i, g3work *w, g3fbuf *tb, int tid){
 			for(jj=0;jj<3;jj++) if(v->related[jj] < 0) bad = 1;
 			v->considered[0] = v->considered[1] = v->considered[2] = No;
 		}
-		if(bad){ why = 2; attempt = 0; continue; }
-		if(sqrt(rmax2) + sqrt(rmax2 + (s->material ? fmax(0,s->material_wmax-s->w2[i]) : 0)) > R * s->cwmin){ why = 3; attempt = 0; continue; }
+		if(bad){ why = 2; attempt = 0;
+            if(ball&&R>=2){int nr=2*R<Rlimit?2*R:Rlimit;if(nr>R)R=nr-1;}
+            continue; }
+		if(!g3_block_complete(s,icown,s->w2[i],sqrt(rmax2),R)){ why = 3; attempt = 0;
+            if(ball&&R>=2){
+                const double nd=(sqrt(rmax2)+sqrt(rmax2+fmax(0,s->material_wmax-s->w2[i])))/s->cwmin;
+                int nr=nd<Rlimit?(int)ceil(nd):Rlimit;if(nr>R+1)R=nr-1;
+            }
+            continue; }
 		if(g3_td_on>0){
 #pragma omp critical (g3_td)
 			{g3_td_nc+=nc;g3_td_R+=R;if(nc>g3_td_ncmax)g3_td_ncmax=nc;if(R>g3_td_Rmax)g3_td_Rmax=R;if(nc>500)g3_td_big++;if(!(trial_radius>0))g3_td_tr0++;}
@@ -735,6 +922,7 @@ static int g3_tessellate_linked(g3sim *s){
 	if(s->material){
 		s->material_wmax=s->w2[0];
 		for(long i=1;i<s->n;i++) s->material_wmax=fmax(s->material_wmax,s->w2[i]);
+		if(g3_localw_on())g3_boxw_build(s);
 	}
 	if(g3_td_on<0)g3_td_on=getenv("LAG3D_TESS_DIAG")?1:0;
 	g3_td_nc=g3_td_R=g3_td_ncmax=g3_td_Rmax=g3_td_big=g3_td_tr0=0;double g3_td_t0=omp_get_wtime();

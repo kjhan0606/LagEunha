@@ -39,6 +39,35 @@ for spec in a[2:]:
         ins = (abs(z[:, 0]-c) < .5) & (abs(z[:, 1]-c) < .5); d = z[ins, 6]/z[ins, 8]; cells = int(ins.sum()); lo, hi = d.min(), d.max()
     print('%-34s %8d %11.2f%% %13.2f%%     [%.4f, %.4f]' % (label, cells, 100*abs(M-R).mean()/R.mean(), 100*abs(M-R)[zone].mean()/R[zone].mean(), lo, hi))
     maps.append((label, M, 100*abs(M-R).mean()/R.mean(), 100*abs(M-R)[zone].mean()/R[zone].mean()))
+if '--attached' in a:      # manuscript layout of 2026-12-03: the two map rows touch, titles inside the panels (text width 7.1 in)
+    plt.rcParams.update({'font.size': 9, 'font.family': 'serif', 'mathtext.fontset': 'stix', 'pdf.fonttype': 42, 'axes.labelsize': 9, 'xtick.labelsize': 7.5, 'ytick.labelsize': 7.5})
+    m = len(maps); W = 7.1; w = 1.19; x0 = .42; yb = .45; hd = 1.45; gap = .42; H = yb+hd+gap+2*w+.22; lev = np.linspace(R.min(), R.max(), 32)[1:-1]
+    f = plt.figure(figsize=(W, H)); sl = slice(int(.15*n), int(.6*n)); bb = dict(facecolor='white', alpha=.9, edgecolor='none', pad=1.2)
+    for q, (label, M, err, errz) in enumerate(maps):
+        ax = f.add_axes([(x0+q*w)/W, (yb+hd+gap+w)/H, w/W, w/H])
+        im = ax.imshow(M, origin='lower', extent=(0, 1, 0, 1), cmap='viridis', vmin=R.min(), vmax=R.max(), interpolation='nearest')
+        ax.contour(g, g, M, levels=lev, colors='k', linewidths=.2); ax.set_xticks([.25, .5, .75]); ax.set_yticks([.25, .5, .75])
+        ax.tick_params(direction='in', top=True, right=True, labelbottom=False, labeltop=True, labelleft=q == 0, length=2.5, pad=2)
+        ax.text(.04, .96, label.replace(' (reference)', '\n(reference)').replace('dynamic ', 'Dynamic\n'), transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb)
+        if q == 0: ax.set_ylabel('$y$', labelpad=1)
+        ax = f.add_axes([(x0+q*w)/W, (yb+hd+gap)/H, w/W, w/H])
+        if q:
+            im2 = ax.imshow((M-R)[sl, sl], origin='lower', extent=(.15, .6, .15, .6), cmap='RdBu_r', vmin=-.3, vmax=.3, interpolation='nearest')
+            ax.text(.04, .96, 'minus reference\n%.2f%%' % errz, transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb)
+        else:
+            ax.imshow(R[sl, sl], origin='lower', extent=(.15, .6, .15, .6), cmap='viridis', vmin=R.min(), vmax=R.max(), interpolation='nearest')
+            ax.contour(g[sl], g[sl], R[sl, sl], levels=lev, colors='k', linewidths=.2)
+            ax.text(.04, .96, 'reference,\ninteraction zone', transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb); ax.set_ylabel('$y$', labelpad=1)
+        ax.set_xticks([.2, .3, .4, .5]); ax.set_yticks([.2, .3, .4, .5]); ax.set_xlabel('$x$', labelpad=1)
+        ax.tick_params(direction='in', top=True, right=True, labelleft=q == 0, length=2.5, pad=2)
+    cb = f.colorbar(im, cax=f.add_axes([(x0+m*w+.06)/W, (yb+hd+gap+w+.05)/H, .08/W, (w-.1)/H])); cb.set_label(r'$\rho$', labelpad=1)
+    cb = f.colorbar(im2, cax=f.add_axes([(x0+m*w+.06)/W, (yb+hd+gap+.05)/H, .08/W, (w-.1)/H]), ticks=[-.3, -.15, 0, .15, .3]); cb.set_label(r'$\rho-\rho_{\rm ref}$', labelpad=0)
+    ax = f.add_axes([x0/W, yb/H, m*w/W, hd/H])
+    for q, (label, M, err, errz) in enumerate(maps):
+        ax.plot(g*np.sqrt(2), np.diagonal(M), '-' if q else 'k-', lw=1.5 if not q else .9, label=label, zorder=10 if not q else 5)
+    ax.set_xlim(.15*np.sqrt(2), .62*np.sqrt(2)); ax.set_xlabel('distance along the diagonal $x=y$', labelpad=1); ax.set_ylabel(r'$\rho$', labelpad=1)
+    ax.tick_params(direction='in', top=True, right=True); ax.legend(fontsize=8, ncol=1, frameon=False, loc='upper left', labelspacing=.2)
+    f.savefig(out, dpi=300); print('saved', out); sys.exit(0)
 m = len(maps); f = plt.figure(figsize=(3.3*m+1.2, 10.8), constrained_layout=True); lev = np.linspace(R.min(), R.max(), 32)[1:-1]
 gs = f.add_gridspec(3, m, height_ratios=[1, 1, .85]); top, mid = [], []
 paper = '--paper' in a; sl = slice(int(.15*n), int(.6*n))   # paper: the second row shows the interaction zone only

@@ -67,44 +67,45 @@ static int v3_find_nearest(const g3sim *s,int i,Var3Ties *ties,double *nearest){
 static int v3_set_weights(g3sim *s,Var3 *b,const GfsVarPressureState *u){
     GfsVarPressureWorkspace *w=&b->w;
     int n=w->c.n,bad=0;
-    /* Each thread owns a consecutive range of sites and one tie buffer. */
-#pragma omp parallel shared(bad)
-    {
-        int tid=0,nt=1;
-#ifdef _OPENMP
-        tid=omp_get_thread_num();nt=omp_get_num_threads();
-#endif
-        int start=(int)((long long)n*tid/nt),end=(int)((long long)n*(tid+1)/nt);
-        Var3Ties ties={0};
+    /* Sites are handled in consecutive chunks, each with its own tie buffer, so that the threads share the
+     * work evenly when the generators are clustered; the list is assembled in site order as before. */
+    const int chunk=512,nch=(n+chunk-1)/chunk;
+    Var3Ties *ct=calloc((size_t)(nch>0?nch:1),sizeof(*ct));
+    if(!ct)abort();
+#pragma omp parallel for schedule(dynamic,1) shared(bad)
+    for(int c=0;c<nch;c++){
+        Var3Ties *ties=ct+c;const int start=c*chunk,end=start+chunk<n?start+chunk:n;
         for(int i=start;i<end;i++){
-            size_t first=ties.n;double d;
-            if(!v3_find_nearest(s,i,&ties,&d)||!isfinite(u[i].W) || ties.n-first>INT_MAX){
+            size_t first=ties->n;double d;
+            if(!v3_find_nearest(s,i,ties,&d)||!isfinite(u[i].W) || ties->n-first>INT_MAX){
 #pragma omp atomic write
                 bad=1;
                 w->near_row[i]=0;
                 continue;
             }
             w->cap[i]=.9*d*d;s->w2[i]=b->converting?u[i].fraction*w->cap[i]:u[i].W;
-            w->near_row[i]=(int)(ties.n-first);
+            w->near_row[i]=(int)(ties->n-first);
         }
-#pragma omp barrier
-#pragma omp single
-        {
-            size_t sum=0;
-            for(int i=0;i<n;i++){
-                int cnt=w->near_row[i];
-                if(sum+(size_t)cnt>INT_MAX){bad=1;break;}
-                w->near_row[i]=(int)sum;sum+=cnt;
-            }
-            w->near_row[n]=(int)sum;
-            if(!bad && sum>b->space_near){
-                b->space_near=sum+sum/8+1;
-                w->near=realloc(w->near,b->space_near*sizeof(*w->near));
-                if(!w->near)abort();
-            }
-        }
-        if(!bad && ties.n)memcpy(w->near+w->near_row[start],ties.list,ties.n*sizeof(*ties.list));
-        free(ties.list);
     }
+    {
+        size_t sum=0;
+        for(int i=0;i<n;i++){
+            int cnt=w->near_row[i];
+            if(sum+(size_t)cnt>INT_MAX){bad=1;break;}
+            w->near_row[i]=(int)sum;sum+=cnt;
+        }
+        w->near_row[n]=(int)sum;
+        if(!bad && sum>b->space_near){
+            b->space_near=sum+sum/8+1;
+            w->near=realloc(w->near,b->space_near*sizeof(*w->near));
+            if(!w->near)abort();
+        }
+    }
+#pragma omp parallel for schedule(dynamic,8)
+    for(int c=0;c<nch;c++){
+        if(!bad && ct[c].n)memcpy(w->near+w->near_row[c*chunk],ct[c].list,ct[c].n*sizeof(*ct[c].list));
+        free(ct[c].list);
+    }
+    free(ct);
     return !bad;
 }

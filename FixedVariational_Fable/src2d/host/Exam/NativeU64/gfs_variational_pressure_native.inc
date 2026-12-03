@@ -608,7 +608,10 @@ static double gfs_variational_pressure_native(SimParameters*s){
  c.gravity[0]=GAS_ACCX(s);c.gravity[1]=GAS_ACCY(s);
  const char*frozen=getenv("GFS_VAR_PRESSURE_FROZEN"),*cf=getenv("GFS_VAR_PRESSURE_CFL");
  c.dynamic=!(frozen&&!strcmp(frozen,"1"));if(cf)c.cfl=strtod(cf,NULL);
- if(!(c.cfl>0&&c.cfl<=.2)||(!rt&&(c.gravity[0]!=0||c.gravity[1]!=0)))MPI_Abort(MPI_COMM(s),99);
+ /* cfl: the bounds are cfl x (linear stability limit 2/omega) and cfl x h/(c_i + c_j + ...), i.e. a Courant number
+  * of cfl/2 in the usual h/c sense. Up to v169 the cap was 0.2 (Courant 0.1); v170 (2026-12-03, user: raise the CFL)
+  * allows up to 0.5 (Courant 0.25, half the linear limit) for tests through GFS_VAR_PRESSURE_CFL. */
+ if(!(c.cfl>0&&c.cfl<=.5)||(!rt&&(c.gravity[0]!=0||c.gravity[1]!=0)))MPI_Abort(MPI_COMM(s),99);
  const int root=gfs_material_mpi_rank()<=0;
  GfsVarPressureState*b=calloc(n,sizeof(*b)),*a=calloc(n,sizeof(*a)),*out=calloc(n,sizeof(*out));
  GfsVarPressureRate*r0=calloc(n,sizeof(*r0)),*r1=calloc(n,sizeof(*r1)),*rend=calloc(n,sizeof(*rend));

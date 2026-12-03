@@ -17,7 +17,7 @@ typedef struct {double **xy; int *count,**owner;} PolygonExport;
 typedef struct {
     Voro2D_point *p2,*s2;Voro2D_Corner *corner;
     Voro3D_point *p3,*s3,*polygon;Voro3D_Vertex *vertex;
-    int *parent,*mirror,*work;unsigned char *used;double (*rel)[3];int capacity;
+    int *parent,*mirror,*work;unsigned char *used;double (*rel)[3];int capacity;double *ball;
 } NativeWork;
 static void *fv_memory(void *p,size_t bytes){
     void *out=realloc(p,bytes?bytes:1);if(!out){fprintf(stderr,"FV geometry allocation failed\n");exit(12);}return out;
@@ -99,6 +99,116 @@ static int fv_intervals(GfsFvMesh *m){
  * exists to enlarge the search; with the switch an empty start box moves on to the next R. The acceptance test of each R
  * (omitted neighbours cannot cut the cell) is unchanged. */
 static int fv_search_expand(void){static int v=-1;if(v<0){const char*e=getenv("GFS_FV_CELL_SEARCH_EXPAND");v=!(e&&!strcmp(e,"0"));}return v;}   /* default on since 2026-11-28 (approved) */
+/* Candidate search for a cell whose bounding sphere holds many generators (GFS_FV_CELL_SEARCH_BALL=1); the same
+ * method as g3_ball_gather of the 3D solver. A generator j can cut a cell only if it lies inside the power ball of
+ * one of the cell's vertices v, |x_j-v|^2-W_j < |v|^2-W_i. The vertices come from a provisional cell built from
+ * every generator of the inner (2*2+1)^dim boxes and one generator of the sampled outer boxes of the block; it
+ * contains the true cell. The block is then bisected: a part outside every ball is dropped as a whole. */
+static int fv_ball_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_FV_CELL_SEARCH_BALL");v=e&&!strcmp(e,"1");}return v;}
+/* generators of the box at offset delta: mode 0 all, 1 the first one, 2 those inside a ball */
+static int fv_box_points(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],const int *head,const int *next,const double (*x)[3],
+        const int ci[3],const int delta[3],int count,int mode,const double *ball,int nv){
+    const int dim=m->dim;int cell[3]={0},mirror=0;double shift[3]={0};
+    for(int a=0;a<dim;a++){
+        int c=ci[a]+delta[a];
+        if(m->bc[a]==GFS_FV_PERIODIC){int wrap=(int)floor((double)c/nc[a]);cell[a]=c-wrap*nc[a];shift[a]=wrap*m->L[a];}
+        else{if(c<0){cell[a]=-1-c;mirror|=1<<a;}else if(c>=nc[a]){cell[a]=2*nc[a]-1-c;mirror|=1<<(a+3);}else cell[a]=c;if(cell[a]<0||cell[a]>=nc[a])return count;}
+    }
+    int b=(cell[2]*nc[1]+cell[1])*nc[0]+cell[0];
+    for(int j=head[b];j>=0;j=next[j]){
+        double rel[3]={0};int identical=mirror==0;
+        for(int a=0;a<dim;a++){
+            double q=x[j][a]+shift[a];if(shift[a]!=0)identical=0;
+            if(mirror&(1<<a))q=2*m->lo[a]-q;
+            if(mirror&(1<<(a+3)))q=2*(m->lo[a]+m->L[a])-q;
+            rel[a]=q-x[i][a];
+        }
+        if(identical&&j==i)continue;
+        if(mode==2){
+            int hit=0;const double wj=m->cell[j].W;
+            for(int k=0;k<nv&&!hit;k++){
+                const double e0=rel[0]-ball[4*k],e1=rel[1]-ball[4*k+1],e2=rel[2]-ball[4*k+2];
+                if(e0*e0+e1*e1+e2*e2<ball[4*k+3]+wj)hit=1;
+            }
+            if(!hit)continue;
+        }
+        fv_grow(w,count+1,dim);w->parent[count]=j;w->mirror[count]=mirror;
+        memcpy(w->rel[count],rel,sizeof(rel));
+        if(dim==2){Voro2D_point *p=w->p2+count;memset(p,0,sizeof(*p));p->x=rel[0];p->y=rel[1];p->w2=m->cell[j].W;p->indx=count;}
+        else{Voro3D_point *p=w->p3+count;memset(p,0,sizeof(*p));p->x=rel[0];p->y=rel[1];p->z=rel[2];p->w2=m->cell[j].W;p->indx=count;}
+        count++;
+        if(mode==1)break;
+    }
+    return count;
+}
+/* Returns the number of candidates of the block of radius R, or -1 when the provisional cell cannot be built. */
+static int fv_ball_gather(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],const double cw[3],const int *head,const int *next,
+        const double (*x)[3],const int ci[3],int R,double cwmin,double Wmax){
+    const int dim=m->dim,Rin=R<2?R:2,st=R>=9?3:(R>=5?2:1),mz=dim==3?1:0;int count=0,d[3]={0};
+    for(d[2]=-Rin*mz;d[2]<=Rin*mz;d[2]++)for(d[1]=-Rin;d[1]<=Rin;d[1]++)for(d[0]=-Rin;d[0]<=Rin;d[0]++)
+        count=fv_box_points(m,i,w,nc,head,next,x,ci,d,count,0,NULL,0);
+    const int q=R/st;
+    for(int c2=-q*mz;c2<=q*mz;c2++)for(int c1=-q;c1<=q;c1++)for(int c0=-q;c0<=q;c0++){
+        d[0]=c0*st;d[1]=c1*st;d[2]=c2*st;
+        if(abs(d[0])<=Rin&&abs(d[1])<=Rin&&abs(d[2])<=Rin)continue;
+        count=fv_box_points(m,i,w,nc,head,next,x,ci,d,count,1,NULL,0);
+    }
+    if(count<dim+1)return -1;
+    if(!w->ball)w->ball=fv_memory(NULL,4*(size_t)FV_VERTEX_CAP*sizeof(double));
+    double *ball=w->ball;const double Wi=m->cell[i].W;int nv=0,vertices;
+    if(dim==2){
+        Voro2D_point center={0};center.w2=Wi;center.indx=-1;
+        vertices=Voro2D_FindVCPowerStrict(&center,w->p2,w->s2+8,count,w->corner,FV_VERTEX_CAP,2*R*cwmin);
+        if(vertices<=0||vertices>=FV_VERTEX_CAP)return -1;
+        Voro2D_Corner *p=w->corner;
+        for(int k=0;k<vertices;k++){ball[4*nv]=p->x;ball[4*nv+1]=p->y;ball[4*nv+2]=0;nv++;p=p->upperlink;}
+    }else{
+        Voro3D_point center={0};center.w2=Wi;center.indx=-1;
+        vertices=Voro3D_FindVCPowerStrict(&center,w->p3,w->s3+8,count,w->vertex,FV_VERTEX_CAP,2*R*cwmin,0,w->work);
+        if(vertices<=0||vertices>=FV_VERTEX_CAP)return -1;
+        for(int k=0;k<vertices;k++)if(w->vertex[k].status==Active){ball[4*nv]=w->vertex[k].x;ball[4*nv+1]=w->vertex[k].y;ball[4*nv+2]=w->vertex[k].z;nv++;}
+    }
+    if(nv<dim+1)return -1;
+    for(int k=0;k<nv;k++){
+        const double r2=ball[4*k]*ball[4*k]+ball[4*k+1]*ball[4*k+1]+ball[4*k+2]*ball[4*k+2];
+        ball[4*k+3]=r2-Wi+1e-9*(r2+fabs(Wi)+fabs(Wmax)+cwmin*cwmin);
+    }
+    int stack[96][6],sp=1;count=0;
+    for(int a=0;a<3;a++){stack[0][2*a]=a<dim?-R:0;stack[0][2*a+1]=a<dim?R:0;}
+    while(sp>0){
+        int lo[3],hi[3];sp--;
+        for(int a=0;a<3;a++){lo[a]=stack[sp][2*a];hi[a]=stack[sp][2*a+1];}
+        int touch_inner=1,inside_inner=1,single=1;
+        for(int a=0;a<dim;a++){
+            if(lo[a]>Rin||hi[a]<-Rin)touch_inner=0;
+            if(lo[a]<-Rin||hi[a]>Rin)inside_inner=0;
+            if(lo[a]!=hi[a])single=0;
+        }
+        if(!touch_inner){
+            int hit=0;
+            for(int k=0;k<nv&&!hit;k++){
+                double d2=0;
+                for(int a=0;a<dim;a++){
+                    const double bl=m->lo[a]+(ci[a]+lo[a])*cw[a]-x[i][a],bh=m->lo[a]+(ci[a]+hi[a]+1)*cw[a]-x[i][a];
+                    const double v=ball[4*k+a],e=v<bl?bl-v:(v>bh?v-bh:0);d2+=e*e;
+                }
+                if(d2<ball[4*k+3]+Wmax)hit=1;
+            }
+            if(!hit)continue;
+        }
+        if(!single){
+            int ax=0,len=hi[0]-lo[0];
+            for(int a=1;a<dim;a++)if(hi[a]-lo[a]>len){len=hi[a]-lo[a];ax=a;}
+            const int mid=lo[ax]+(hi[ax]-lo[ax])/2;
+            if(sp+2>96){fprintf(stderr,"FV geometry: ball search stack\n");exit(12);}
+            for(int a=0;a<3;a++){stack[sp][2*a]=lo[a];stack[sp][2*a+1]=hi[a];stack[sp+1][2*a]=lo[a];stack[sp+1][2*a+1]=hi[a];}
+            stack[sp][2*ax+1]=mid;stack[sp+1][2*ax]=mid+1;sp+=2;
+            continue;
+        }
+        count=fv_box_points(m,i,w,nc,head,next,x,ci,lo,count,inside_inner?0:2,ball,nv);
+    }
+    return count;
+}
 static int fv_native_cell(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],
         const double cw[3],const int *head,const int *next,const double (*x)[3],double Wmax,int *max_candidates,PolygonExport *export){
     const int dim=m->dim;int ci[3]={0},Rlimit=2;
@@ -106,8 +216,9 @@ static int fv_native_cell(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],
     for(int a=0;a<dim;a++){ci[a]=(int)floor((x[i][a]-m->lo[a])/cw[a]);if(ci[a]>=nc[a])ci[a]=nc[a]-1;if(ci[a]<0)ci[a]=0;Rlimit=Rlimit>2*nc[a]+4?Rlimit:2*nc[a]+4;cwmin=fmin(cwmin,cw[a]);}
     GfsFvGeometry *g=m->geometry+i;
     for(int R=1;R<=Rlimit;R++){
-        int count=0;
-        for(int dz=dim==3?-R:0;dz<=(dim==3?R:0);dz++)for(int dy=-R;dy<=R;dy++)for(int dx=-R;dx<=R;dx++){
+        int count=0,balled=0;
+        if(R>=3&&fv_ball_on()){const int nb=fv_ball_gather(m,i,w,nc,cw,head,next,x,ci,R,cwmin,Wmax);if(nb>=0){count=nb;balled=1;}}
+        if(!balled)for(int dz=dim==3?-R:0;dz<=(dim==3?R:0);dz++)for(int dy=-R;dy<=R;dy++)for(int dx=-R;dx<=R;dx++){
             int delta[3]={dx,dy,dz},cell[3]={0},mirror=0,skip=0;double shift[3]={0};
             for(int a=0;a<dim;a++){
                 int c=ci[a]+delta[a];
@@ -156,7 +267,10 @@ static int fv_native_cell(GfsFvMesh *m,int i,NativeWork *w,const int nc[3],
          * |x|<=radius their radical half-space cannot cut this cell if
          * d>radius+sqrt(radius^2+max(Wmax-Wi,0)). Gauge invariant. */
         double radius=sqrt(radius2),needed=radius+sqrt(radius2+fmax(0,Wmax-m->cell[i].W));
-        if(bad||needed>R*cwmin)continue;
+        if(bad||needed>R*cwmin){
+            if(R>=2&&fv_ball_on()){int nr=bad?2*R:(int)ceil(needed/cwmin);if(nr>Rlimit)nr=Rlimit;if(nr>R+1)R=nr-1;}   /* jump to the needed block */
+            continue;
+        }
         g->faces=g->points=0;
         if(dim==2){
             const double node[3]={-sqrt(.6),0,sqrt(.6)},weight[3]={5./9,8./9,5./9};
@@ -246,7 +360,7 @@ static int geometry_export(GfsFvMesh *m,PolygonExport *export){
                 if(d==2 && !export && certified_previous_faces(m,i,nc,cw,head,next,x,Wmax)){certified++;continue;}
                 if(fv_native_cell(m,i,&w,nc,cw,head,next,x,Wmax,&maximum,export))bad=1;
             }
-            free(w.p2);free(w.s2);free(w.corner);free(w.p3);free(w.s3);free(w.polygon);free(w.vertex);free(w.parent);free(w.mirror);free(w.work);free(w.rel);free(w.used);
+            free(w.p2);free(w.s2);free(w.corner);free(w.p3);free(w.s3);free(w.polygon);free(w.vertex);free(w.parent);free(w.mirror);free(w.work);free(w.rel);free(w.used);free(w.ball);
         }
         if(getenv("LAG_FACE_COUNTS"))fprintf(stderr,"[previous faces] certified=%d native=%d\n",certified,n-certified);
         if(maximum>m->maximum_candidates)m->maximum_candidates=maximum;

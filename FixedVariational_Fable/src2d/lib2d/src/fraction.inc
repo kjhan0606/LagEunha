@@ -12,6 +12,8 @@
 static int vp_bound_coupled(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_BOUND_COUPLED");v=e&&!strcmp(e,"1");
     if(e&&strcmp(e,"0")&&strcmp(e,"1")){fprintf(stderr,"GFS_VAR_BOUND_COUPLED=%s: only 0 and 1 exist (the power-estimate modes 2 and 3 were removed 2026-11-29)\n",e);abort();}}return v;}
 static double *vp_coupled_om2=NULL;static int vp_coupled_n=0;
+/* GFS_VAR_COUPLED_DIAG probe (2026-12-03, DIAGNOSTIC): the pair of largest lever of the worst cell */
+static int vp_probe_k=-1,vp_probe_o=-1;static double vp_probe_A,vp_probe_L,vp_probe_phi,vp_probe_l[2];
 static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureState *s,const SharedGraph *g){
     const int n=g->n,nf=g->nf;
     if(vp_coupled_n<n){free(vp_coupled_om2);vp_coupled_om2=malloc((size_t)n*sizeof(double));vp_coupled_n=vp_coupled_om2?n:0;if(!vp_coupled_om2)return 0;}
@@ -97,6 +99,30 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
             }
         }
         free(bl);free(bc);
+    }
+    /* GFS_VAR_COUPLED_DIAG=1 (2026-12-03): DIAGNOSTIC, no effect on the evolution. For the cell with the largest
+     * coupled frequency, print each face: neighbour, d, d/sqrt(V), area, K, lever L = |n/2 - c/d| and the offset
+     * |c - d n/2| of the face centroid from the pair midpoint, and the neighbour's frequency. */
+    if(getenv("GFS_VAR_COUPLED_DIAG")){
+        int wk=-1;double wo=0;for(int i=0;i<n;i++)if(vp_coupled_om2[i]>wo){wo=vp_coupled_om2[i];wk=i;}
+        if(wk>=0&&vp_probe_k<0){          /* record the face of largest lever of the worst cell for the probe (operator.c) */
+            double bl=0;
+            for(int a=start[wk];a<start[wk+1];a++){const int e=inc[a];const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;
+                const int first=ed.i==wk,o=first?ed.j:ed.i;if(o<0||o>=n||f->mirror||L[e]<=bl)continue;bl=L[e];
+                vp_probe_k=wk;vp_probe_o=o;vp_probe_A=f->area;vp_probe_L=L[e];
+                vp_probe_phi=K[e]*(1/g->diag[wk]+1/g->diag[o])/2;
+                for(int t=0;t<2;t++){const double nout=first?f->normal[t]:-f->normal[t],crel=first?f->centroid[t]:f->centroid[t]-f->r[t];vp_probe_l[t]=.5*nout-crel/f->distance;}}
+            if(vp_probe_k>=0)fprintf(stderr,"[COUPLED_DIAG] probe pair %d-%d A %.4g L %.4g phi %.6f predicted G entry A L (1-phi) %.4g, Gamma_k %.4g Gamma_o %.4g\n",
+                vp_probe_k,vp_probe_o,vp_probe_A,vp_probe_L,vp_probe_phi,vp_probe_A*vp_probe_L*(1-vp_probe_phi),gamma*s[vp_probe_k].P/s[vp_probe_k].V,gamma*s[vp_probe_o].P/s[vp_probe_o].V);
+        }
+        if(wk>=0){
+            fprintf(stderr,"[COUPLED_DIAG] cell %d omega %.4g V %.4g m %.4g P %.4g W %.6g\n",wk,sqrt(wo),s[wk].V,s[wk].m,s[wk].P,s[wk].W);
+            for(int a=start[wk];a<start[wk+1];a++){const int e=inc[a];const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;
+                const int first=ed.i==wk,o=first?ed.j:ed.i;double off=0;
+                for(int t=0;t<2;t++){const double crel=first?f->centroid[t]:f->centroid[t]-f->r[t];const double nout=first?f->normal[t]:-f->normal[t];const double u=crel-.5*f->distance*nout;off+=u*u;}
+                fprintf(stderr,"[COUPLED_DIAG]   face %d nb %d d %.4g d/h %.4g area %.4g K %.4g L %.4g offset %.4g (offset/h %.4g) nb omega %.4g W_nb %.6g\n",
+                    e,o,f->distance,f->distance/sqrt(s[wk].V),f->area,K[e],L[e],sqrt(off),sqrt(off)/sqrt(s[wk].V),o>=0&&o<n?sqrt(vp_coupled_om2[o]):0,o>=0&&o<n?s[o].W:0);}
+        }
     }
     free(start);free(inc);free(K);free(L);free(R);
     return 1;

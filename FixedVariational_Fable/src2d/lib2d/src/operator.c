@@ -712,7 +712,33 @@ int gfs_var_pressure_evaluate_trial(GfsVarPressureWorkspace*w,GfsVarPressureStat
     return ok;
 }
 int gfs_var_pressure_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
- GfsVarPressureRate*r,GfsVarPressureAudit*a){return gfs_var_pressure_evaluate_trial(w,s,r,a,0);}
+ GfsVarPressureRate*r,GfsVarPressureAudit*a){
+ const int ok=gfs_var_pressure_evaluate_trial(w,s,r,a,0);
+ /* GFS_VAR_PAIR_PROBE=1 with GFS_VAR_COUPLED_DIAG=1 (2026-12-03): DIAGNOSTIC, ends the run. Linear response of
+  * the stiff pair recorded by coupled_frequency: (1) a relative velocity dv along the lever direction of cell k:
+  * change of Vdot_k, Vdot_o per dv; (2) a pressure change dP_k (through U_k): change of F_k.l^ and F_o.l^ per dP. */
+ static int probed=0;
+ if(ok&&!probed&&getenv("GFS_VAR_PAIR_PROBE")&&vp_probe_k>=0){
+  probed=1;const int n=w->c.n,k=vp_probe_k,o=vp_probe_o;
+  GfsVarPressureState*s2=malloc((size_t)n*sizeof*s2);GfsVarPressureRate*r2=malloc((size_t)n*sizeof*r2);GfsVarPressureAudit a2;
+  const double ln=hypot(vp_probe_l[0],vp_probe_l[1]),lh[2]={vp_probe_l[0]/ln,vp_probe_l[1]/ln};
+  fprintf(stderr,"[PAIR_PROBE] pair %d-%d x_k %.9g %.9g x_o %.9g %.9g v_k %.6g %.6g v_o %.6g %.6g lever (%.4g, %.4g) |l| %.4g\n",k,o,s[k].x[0],s[k].x[1],s[o].x[0],s[o].x[1],s[k].v[0],s[k].v[1],s[o].v[0],s[o].v[1],vp_probe_l[0],vp_probe_l[1],ln);
+  for(int pass=0;pass<4;pass++){
+   const double dv=(pass==0?1e-5:pass==1?-1e-5:0),dU=(pass==2?1e-6*s[k].U:pass==3?-1e-6*s[k].U:0);
+   memcpy(s2,s,(size_t)n*sizeof*s2);
+   for(int t=0;t<2;t++)s2[k].v[t]+=dv*lh[t];
+   s2[k].U+=dU;
+   memset(&a2,0,sizeof a2);
+   if(!gfs_var_pressure_evaluate_trial(w,s2,r2,&a2,0)){fprintf(stderr,"[PAIR_PROBE] pass %d failed %d\n",pass,a2.failure);continue;}
+   double fk=0,fo=0,fk0=0,fo0=0;for(int t=0;t<2;t++){fk+=r2[k].force[t]*lh[t];fo+=r2[o].force[t]*lh[t];fk0+=r[k].force[t]*lh[t];fo0+=r[o].force[t]*lh[t];}
+   fprintf(stderr,"[PAIR_PROBE] pass %d dv %.3g dU %.3g (dP %.4g): dVdot_k %.6g dVdot_o %.6g | dF_k.l %.6g dF_o.l %.6g | P_k %.6g P2_k %.6g\n",
+    pass,dv,dU,s2[k].P-s[k].P,r2[k].Vdot-r[k].Vdot,r2[o].Vdot-r[o].Vdot,fk-fk0,fo-fo0,s[k].P,s2[k].P);
+  }
+  fprintf(stderr,"[PAIR_PROBE] predicted |dVdot|/dv: A L (1-phi) = %.6g, A L = %.6g\n",vp_probe_A*vp_probe_L*(1-vp_probe_phi),vp_probe_A*vp_probe_L);
+  free(s2);free(r2);fflush(stderr);exit(3);
+ }
+ return ok;
+}
 
 int gfs_var_set_extensive(GfsVarPressureWorkspace*w,int use){
  if(!w || (use && !w->c.dynamic))return 0;
