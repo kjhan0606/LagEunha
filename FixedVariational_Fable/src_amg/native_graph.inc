@@ -444,6 +444,74 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
     for(int i=0;i<n;i++)start[i+2]+=start[i+1];
     for(int e=0;e<nf;e++){inc[start[ei[2*e]+1]++]=e;inc[start[ei[2*e+1]+1]++]=e;}
     const double gamma=w->c.gamma;
+    /* FACTORED FORM of the row sums below (same sums, O(faces) per cell instead of O(faces^2)): the inner loop over the
+     * faces g of a neighbour o is a sum over ALL faces of o minus the face e shared with k, so it needs only two
+     * per-cell totals, VL_o = sum_g Kd_g lam_g and S_o = sum_g Kd_g |lam_g| / sqrt(m_other). The scatter to the second
+     * ring is gathered through B_o = sum_k G_k R_k |cf_ke|. Valid when no two cells share more than one face (then
+     * g != e implies q != k); otherwise, or with LAG3D_COUPLED_REF=1, the direct double loop below is used. */
+    static int refmode=-1;if(refmode<0){const char*e_=getenv("LAG3D_COUPLED_REF");refmode=e_?atoi(e_):0;}
+    int dup=0;
+    #pragma omp parallel if(n>1024)
+    {
+        int *stamp=malloc((size_t)(n+1)*sizeof(int));
+        if(stamp){for(int i=0;i<n;i++)stamp[i]=-1;
+            #pragma omp for schedule(static) reduction(|:dup)
+            for(int k=0;k<n;k++)for(int a_=start[k];a_<start[k+1];a_++){const int e=inc[a_],o=ei[2*e]==k?ei[2*e+1]:ei[2*e];if(stamp[o]==k||o==k)dup|=1;stamp[o]=k;}
+        }else{
+            #pragma omp atomic write
+            dup=1;
+        }
+        free(stamp);
+    }
+    if(!dup&&refmode!=1){
+        double *C=malloc((size_t)(6*n+6)*sizeof(double)),*nbm=malloc((size_t)(2*nf+2)*sizeof(double));
+        if(!C||!nbm){free(C);free(nbm);free(start);free(inc);free(ei);free(E);free(im);return 0;}
+        /* C[6k..]: VL (3), S, G R, |self| */
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int o=0;o<n;o++){
+            double v0=0,v1=0,v2=0,S=0;
+            for(int b=start[o];b<start[o+1];b++){const int ge=inc[b];const double *y=E+7*ge;const int q=ei[2*ge]==o?ei[2*ge+1]:ei[2*ge];
+                v0+=y[0]*y[2];v1+=y[0]*y[3];v2+=y[0]*y[4];S+=y[0]*y[1]*im[2*q];}
+            C[6*o]=v0;C[6*o+1]=v1;C[6*o+2]=v2;C[6*o+3]=S;
+        }
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int k=0;k<n;k++){
+            double hk=0;for(int a_=start[k];a_<start[k+1];a_++)hk+=E[7*inc[a_]+6];
+            const double idk=im[2*k+1];double Rk=0,self[3]={0,0,0};
+            for(int a_=start[k];a_<start[k+1];a_++){
+                const int e=inc[a_];const double *x=E+7*e;const GfsFvNativeFace*f=g->edge[e].f;
+                const int first=ei[2*e]==k,o=first?ei[2*e+1]:ei[2*e];const double sg=first?1.:-1.,ido=im[2*o+1];
+                const double coef=-2*x[5]+hk*x[0]*idk+x[6]*x[0]*ido,cf=-x[6]*ido;const double *Co=C+6*o;
+                double q2=0;
+                for(int t=0;t<3;t++){const double ac=x[5]*sg*f->normal[t],cl=coef*x[2+t];self[t]+=ac+cl;
+                    const double nb=ac-cl+cf*(Co[t]-x[0]*x[2+t]);q2+=nb*nb;}
+                const double c_=sqrt(q2);nbm[2*e+(first?0:1)]=c_;
+                Rk+=c_*im[2*o]+fabs(cf)*(Co[3]-x[0]*x[1]*im[2*k]);
+            }
+            const double c_=sqrt(self[0]*self[0]+self[1]*self[1]+self[2]*self[2]);Rk+=c_*im[2*k];
+            C[6*k+4]=gamma*s[k].P/s[k].V*Rk;C[6*k+5]=c_;
+        }
+        double *Bt=malloc((size_t)(n+1)*sizeof(double));
+        if(!Bt){free(C);free(nbm);free(start);free(inc);free(ei);free(E);free(im);return 0;}
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int o=0;o<n;o++){double B_=0;
+            for(int b=start[o];b<start[o+1];b++){const int e=inc[b],k=ei[2*e]==o?ei[2*e+1]:ei[2*e];B_+=E[7*e+6]*C[6*k+4];}
+            Bt[o]=B_;}
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int q=0;q<n;q++){
+            const double GRq=C[6*q+4];double om=GRq*C[6*q+5];
+            for(int a_=start[q];a_<start[q+1];a_++){
+                const int ge=inc[a_];const double *y=E+7*ge;const int first=ei[2*ge]==q,o=first?ei[2*ge+1]:ei[2*ge];const double ido=im[2*o+1];
+                const double Bo=Bt[o]-y[6]*GRq;                 /* sum over the faces of o other than ge: G_k R_k |cf_ke| diag_o */
+                om+=C[6*o+4]*nbm[2*ge+(first?1:0)]+y[0]*y[1]*ido*Bo;
+            }
+            v3_coupled_om2[q]=om*im[2*q];
+        }
+        free(C);free(nbm);free(Bt);
+        if(refmode!=2){free(start);free(inc);free(ei);free(E);free(im);return 1;}
+    }
+    double *chk=NULL;                                          /* LAG3D_COUPLED_REF=2: compare the factored form with the double loop */
+    if(!dup&&refmode==2){chk=malloc((size_t)(n+1)*sizeof(double));if(chk)for(int i=0;i<n;i++){chk[i]=v3_coupled_om2[i];v3_coupled_om2[i]=0;}}
     /* Signed coefficient of each t_g in the residual volume rate of cell k (one-sweep closure,
      * w_i = sum_{g in i} K_g d_g t_g / diag_i with t_g outward from i):
      *   own face g=(k,o):        -A_g + h_k K_g d_g/diag_k + (A_g/2) K_g/diag_o,   h_k = sum_e A_e/(2 d_e)
@@ -487,6 +555,8 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
         }
         free(bl);free(bc);
     }
+    if(chk){double worst=0;for(int i=0;i<n;i++){const double d_=fabs(chk[i]-v3_coupled_om2[i]),r_=fabs(v3_coupled_om2[i]);if(r_>0&&d_/r_>worst)worst=d_/r_;}
+        fprintf(stderr,"[coupled_frequency check] n=%d max relative difference factored vs double loop %.3e\n",n,worst);free(chk);}
     free(start);free(inc);free(ei);free(E);free(im);
     return 1;
 }

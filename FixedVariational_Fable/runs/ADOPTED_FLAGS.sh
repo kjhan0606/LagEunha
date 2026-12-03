@@ -3,7 +3,9 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v175; ADOPTED_3D=solver_cd73a
+ADOPTED_1D=p38; ADOPTED_2D=v175; ADOPTED_3D=solver_cd74a
+# 2026-12-04 00:10: 3D solver_cd74a = cd73a with the row bound coupled_frequency in factored O(faces) form (same sums; snapshots
+# bit-identical to cd73a in 3D Sedov and Noh); CPU per generator per macro step: Sedov 247 -> 218 us, Noh 109 us.
 # 2026-12-03 23:55: 2D v175 = v174 + GFS_FV_CELL_SEARCH_LOCALW=1 (distance-resolved weight bound of the search block, the 3D rule
 # LAG3D_TESS_LOCALW); regression runs/al_* equal to runs/ad_* (v174) in all nine families; 2D Sedov 110 -> 69 us per generator per macro step.
 # 2026-12-03 (user: "1. 새 탐색을 기본값으로 2. 채택"): GFS_VAR_AV_SQUEEZE=2 (head-on repulsion, locally implicit) in the 1D, 2D and 3D
