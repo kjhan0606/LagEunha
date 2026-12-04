@@ -183,18 +183,23 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
     #pragma omp critical
     fprintf(stderr,"[cylinder geometry] native cell %d at (%.9g,%.9g) failed\n",i,m.cell[i].q[0],m.cell[i].q[1]);
     bad=1;continue;}
-   GfsFvGeometry*g=m.geometry+i;double nearest=HUGE_VAL;int at=-1;
+   GfsFvGeometry*g=m.geometry+i;double nearest=HUGE_VAL;int at=-1,premirror=0;
    for(int k=0;k<g->faces;k++){
     GfsFvNativeFace*f=g->face+k;int j=f->j;
-    if(f->mirror){bad=1;continue;}
+    if(f->mirror){
+     /* 2026-12-04: a wall cell of a PATCH has no neighbours across the solid, so its unclipped cell runs through the
+      * solid to the reflecting box of the patch. Those faces lie inside the solid and are removed by the clip; the
+      * cell is accepted if no reflected face is left afterwards. */
+     if(w->region_solid){premirror=1;continue;}
+     if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","mirror face",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;continue;}
     if(j>=n&&w->alias[j]>=0)f->j=w->alias[j];
     if(f->distance<nearest){nearest=f->distance;at=k;}
    }
    /* On the zero-owned-W nearest build, use the UNCLIPPED native cell.
     * External W must also be zero for a true nearest-neighbour ceiling. */
    if(!w->nearest_valid){
-    if(at<0){bad=1;continue;}GfsFvNativeFace*f=g->face+at;
-    if(w->motion_neighbors && !motion_cache_nearest(w,i,g,nearest)){bad=1;continue;}
+    if(at<0){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","no face",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;continue;}GfsFvNativeFace*f=g->face+at;
+    if(w->motion_neighbors && !motion_cache_nearest(w,i,g,nearest)){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","motion cache",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;continue;}
     w->cap[i]=w->c.pair_limit*nearest*nearest;w->near[i]=f->j;w->mirror[i]=0;
     for(int d=0;d<2;d++)w->cx[i][d]=2*w->c.pair_limit*f->r[d];
    }
@@ -202,16 +207,18 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
     #pragma omp critical
     fprintf(stderr,"[cylinder geometry] clip of cell %d at (%.9g,%.9g) failed: reason %d value %.6g\n",i,m.cell[i].q[0],m.cell[i].q[1],vp_clip_reason,vp_clip_value);
     bad=1;continue;}
+   if(premirror){int left=0;for(int k=0;k<g->faces;k++)if(g->face[k].mirror)left=1;
+    if(left){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] reflected face left after the clip, cell %d of %d at (%.6g,%.6g)\n",i,n,m.cell[i].q[0],m.cell[i].q[1]);bad=1;continue;}}
    /* Inspect the actual fluid polygon, not the part hidden inside the solid.
     * Keep the original bitwise path when the cap has no physical support. */
    if(vp_box_needed(w,i)){
-    if(fv_native_cell(&m,i,work,nc,cw,head,next,x,Wmax,&maximum,NULL)){bad=1;continue;}
+    if(fv_native_cell(&m,i,work,nc,cw,head,next,x,Wmax,&maximum,NULL)){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","box native",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;continue;}
     for(int k=0;k<g->faces;k++){
      GfsFvNativeFace*f=g->face+k;int j=f->j;
-     if(f->mirror)bad=1;
+     if(f->mirror){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","box mirror",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;}
      if(j>=n&&w->alias[j]>=0)f->j=w->alias[j];
     }
-    if(vp_box_clip(w,i)||((!w->noclip||w->region_solid)&&vp_cylinder_clip(w,i)))bad=1;
+    if(vp_box_clip(w,i)||((!w->noclip||w->region_solid)&&vp_cylinder_clip(w,i))){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4 geom] %s cell %d of %d at (%.6g,%.6g) noclip %d solid %d\n","box clip",i,n,m.cell[i].q[0],m.cell[i].q[1],w->noclip,w->region_solid);bad=1;}
    }
   }
  }

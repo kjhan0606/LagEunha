@@ -837,9 +837,11 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
  }
  if(w->re_diff>0){
   for(int i=0;i<n;i++)r[i].entropy_factor=1;
+  if(w->cylinder){if(!vp_physical_viscosity_open(w,s,r,a)){free(c);a->failure=13;return 0;}}
+  else{
   if(!vp_physical_viscosity(w,s,r,a)){free(c);a->failure=13;return 0;}
-  if(!vp_re_scalar(w,s,r,a,NULL,NULL)){free(c);a->failure=14;return 0;}
- }
+  if(!vp_re_scalar(w,s,r,a,NULL,NULL)){free(c);a->failure=14;return 0;}}
+ }else vp_visc_external=0;
  /* GFS_VAR_MESH_SPRING=beta0 (2026-12-04, user: a restoring force that removes the offset between the generator and
   * the centre of mass of its cell; approved as a switch, default off). The term of Hess & Springel (2010, eq. 33):
   * every cell carries the energy e_i = k_i |c_i - x_i|^2, k_i = beta0 U_i / V_i^(2/D) (D = 2: beta0 P_i/(gamma-1)).
@@ -991,7 +993,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
    for(int i=0;i<n;i++){double row[7]={s[i].x[0],s[i].x[1],s[i].v[0],s[i].v[1],s[i].m,s[i].V,s[i].P};fwrite(row,8,7,fp);fwrite(dump_ledger[i],8,12,fp);}
    fclose(fp);}
   pair_ledger=NULL;}
- external+=external_av;w->boundary.external_power=external;w->boundary.external_av_power=external_av;
+ external+=external_av+(w->cylinder?vp_visc_external:0);w->boundary.external_power=external;w->boundary.external_av_power=external_av;
  a->energy=energy+potential;a->potential=potential;a->power_defect=power-external;a->power_scale=scale+fabsl(external);
  a->min_entropy_factor=1;
  free(hs_S);free(hs_self);

@@ -327,7 +327,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
          fprintf(stderr,"[SLOW_DIAG] t=%.6g ring %d cells %d: max |dF|/Fmax %.3e, sum|dF|/sum|F| %.3e; max |de|/emax %.3e, sum|de|/sum|e| %.3e; max |dWdot|/Wdotmax %.3e (largest dF at cell %d, rho %.3g)\n",
           gfs_rk4_context_time,dq,cnt,fm>0?df/fm:0,sfa>0?sf/sfa:0,em>0?de/em:0,sea>0?se/sea:0,wm>0?dw/wm:0,arg,arg>=0?b[arg].m/b[arg].V:0);}}}
       gfs_var_cell_bounds_set(w,bound);
-     }else{patch=0;nfresh=0;free(held);held=NULL;free(slow);slow=NULL;for(int i=0;i<n;i++)lev[i]=0;gfs_var_cell_bounds_set(w,bound);gfs_vp_region_why=98;}
+     }else{fprintf(stderr,"[BLOCK_REGION] slow part: patch evaluation failed, failure %d\n",R.audit.failure);patch=0;nfresh=0;free(held);held=NULL;free(slow);slow=NULL;for(int i=0;i<n;i++)lev[i]=0;gfs_var_cell_bounds_set(w,bound);gfs_vp_region_why=98;}
     }
    }
    if(!patch)gfs_vp_region_free(&R);
@@ -768,7 +768,11 @@ static double gfs_variational_pressure_native(SimParameters*s){
       * be repeated. A bound that merely drifts below the step (ratio near 1) is not an event: as in the midpoint
       * drivers, a step chosen from the bound of its start state is not repeated for that. */
      /* (a passive scalar continues in the same way: its rate of the closing tick opens the next step) */
-     const int lazy=ok&&cont&&!cylinder&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl);
+     /* GFS_VAR_BLOCK_CONTINUE_CYL=1 (2026-12-04, speed; default off): continuous ticks also with the solid body. The
+      * closing tick is a whole-mesh evaluation with the exterior samples of the end time, and its exterior power is
+      * what the workspace reports to the next step, exactly as its rates are. */
+     static int contc=-1;if(contc<0){const char*e=getenv("GFS_VAR_BLOCK_CONTINUE_CYL");contc=e&&!strcmp(e,"1");}
+     const int lazy=ok&&cont&&(!cylinder||contc)&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl);
      if(lazy){
       long double en=0;for(int i=0;i<n;i++)en+=out[i].U+.5L*out[i].m*(out[i].v[0]*out[i].v[0]+out[i].v[1]*out[i].v[1]);
       #pragma omp parallel for schedule(static) if(n>4096)

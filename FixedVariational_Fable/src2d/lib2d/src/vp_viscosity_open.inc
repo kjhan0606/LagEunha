@@ -1,0 +1,81 @@
+/* PHYSICAL VISCOSITY ON A MESH WITH A SOLID BODY AND EXTERIOR SAMPLES (2026-12-04, user: a cylinder run that can be
+ * compared with the literature). The same Newtonian stress as vp_physical_viscosity (affine-exact least-squares
+ * gradient with A/d weights and its exact transpose), plus:
+ *   wall face (j < 0): the neighbour is the image of the cell across the wall. GFS_VAR_WALL_NOSLIP=1: image velocity
+ *     -v_i (zero velocity at the wall, the image construction is affine exact); otherwise the reflected velocity
+ *     (slip, no tangential stress). The image has no freedom of its own: its share of the transpose acts on cell i.
+ *     The wall is at rest, so it takes momentum (the drag) and no energy.
+ *   exterior sample (j >= n): prescribed state; the force on it is dropped and its power is booked as external power.
+ * Q_i = V_i tau_i : G_i >= 0 and sum_i (v_i . F_i + Q_i) = external power exactly.
+ * GFS_VAR_VISCOSITY_NU = kinematic viscosity. No conduction and no dye in this form. */
+static double vp_visc_external=0,vp_wall_force[4]={0,0,0,0};
+static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,GfsVarPressureRate*r,GfsVarPressureAudit*a){
+ const int n=w->c.n;const double nu=w->re_diff;vp_visc_external=0;
+ if(!(nu>0))return 1;
+ static int noslip=-1,report=-1;
+ if(noslip<0){const char*e=getenv("GFS_VAR_WALL_NOSLIP");noslip=e&&!strcmp(e,"1");e=getenv("GFS_VAR_WALL_FORCE");report=e?atoi(e):0;}
+ long double ext=0,fw[4]={0,0,0,0};double bound=0;int bad=0;
+ memset(w->visc,0,(size_t)n*sizeof(*w->visc));
+#pragma omp parallel for if(n>1024) reduction(|:bad) schedule(static)
+ for(int i=0;i<n;i++){
+  const GfsFvGeometry*g=w->mesh.geometry+i;double xx=0,xy=0,yy=0,t[4]={0};
+  for(int k=0;k<g->faces;k++){
+   const GfsFvNativeFace*f=g->face+k;const int j=f->j;const double z=f->area/f->distance,x=f->r[0],y=f->r[1];double dv[2];
+   if(!(f->distance>0)||!(f->area>=0)){bad=1;continue;}
+   if(j<0){
+    if(noslip){dv[0]=-2*s[i].v[0];dv[1]=-2*s[i].v[1];}
+    else{const double vn=s[i].v[0]*f->normal[0]+s[i].v[1]*f->normal[1];dv[0]=-2*vn*f->normal[0];dv[1]=-2*vn*f->normal[1];}
+   }else{const GfsVarPressureState*sj=vp_cyl_state(w,s,j);for(int d=0;d<2;d++)dv[d]=vp_sign(f->mirror,d)*sj->v[d]-s[i].v[d];}
+   xx+=z*x*x;xy+=z*x*y;yy+=z*y*y;
+   for(int d=0;d<2;d++){t[2*d]+=z*dv[d]*x;t[2*d+1]+=z*dv[d]*y;}
+  }
+  const double det=xx*yy-xy*xy;
+  if(!(det>0)||!isfinite(det)){bad=1;continue;}
+  double*b=w->visc[i];b[0]=yy/det;b[1]=-xy/det;b[2]=xx/det;
+  double G[4];for(int d=0;d<2;d++){G[2*d]=t[2*d]*b[0]+t[2*d+1]*b[1];G[2*d+1]=t[2*d]*b[1]+t[2*d+1]*b[2];}
+  const double div=G[0]+G[3],mnu=s[i].m*nu;
+  b[3]=mnu*(2*G[0]-(2./3)*div);b[4]=mnu*(G[1]+G[2]);b[5]=mnu*(2*G[3]-(2./3)*div);
+  const double ex=G[0]-div/3,ey=G[3]-div/3,ez=-div/3,exy=.5*(G[1]+G[2]);
+  b[6]=2*mnu*(ex*ex+ey*ey+ez*ez+2*exy*exy);
+  if(!(b[6]>=0)||!isfinite(b[6])){bad=1;continue;}
+  r[i].heat+=b[6];
+ }
+ if(bad)return 0;
+ /* face forces in parallel (slot foff[i]+k), then summed into both cells in the serial order */
+ long*foff=malloc((size_t)(n+1)*sizeof(long));double*pq=NULL;
+ if(foff){foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;pq=malloc(2*(size_t)foff[n]*sizeof(double)+8);}
+ if(!foff||!pq){free(foff);free(pq);return 0;}
+#pragma omp parallel for if(n>1024) reduction(max:bound) schedule(static)
+ for(int i=0;i<n;i++){
+  const GfsFvGeometry*g=w->mesh.geometry+i;const double*b=w->visc[i];double S=0,gx=0,gy=0;
+  for(int k=0;k<g->faces;k++){
+   const GfsFvNativeFace*f=g->face+k;const double z=f->area/f->distance;
+   const double ax=z*(b[0]*f->r[0]+b[1]*f->r[1]),ay=z*(b[1]*f->r[0]+b[2]*f->r[1]);
+   pq[2*(foff[i]+k)]=b[3]*ax+b[4]*ay;pq[2*(foff[i]+k)+1]=b[4]*ax+b[5]*ay;
+   S+=hypot(ax,ay);gx+=ax;gy+=ay;
+  }
+  S+=hypot(gx,gy);
+  /* explicit diffusion bound: |G^T 2 nu G| <= 2 nu (row sum of |a|)^2 (8 nu / h^2 on a square lattice) */
+  bound=fmax(bound,2*nu*S*S);
+ }
+ for(int i=0;i<n;i++){
+  const GfsFvGeometry*g=w->mesh.geometry+i;
+  for(int k=0;k<g->faces;k++){
+   const GfsFvNativeFace*f=g->face+k;const int j=f->j;const double fx=pq[2*(foff[i]+k)],fy=pq[2*(foff[i]+k)+1];
+   if(j<0){
+    if(noslip){r[i].force[0]+=2*fx;r[i].force[1]+=2*fy;fw[0]-=2*fx;fw[1]-=2*fy;}
+    else{const double fn=fx*f->normal[0]+fy*f->normal[1];r[i].force[0]+=2*fn*f->normal[0];r[i].force[1]+=2*fn*f->normal[1];fw[0]-=2*fn*f->normal[0];fw[1]-=2*fn*f->normal[1];}
+    fw[2]+=s[i].P*f->area*f->normal[0];fw[3]+=s[i].P*f->area*f->normal[1];      /* pressure of the cell on the wall (normal points out of the cell) */
+   }else{
+    r[i].force[0]+=fx;r[i].force[1]+=fy;
+    if(j<n){r[j].force[0]-=vp_sign(f->mirror,0)*fx;r[j].force[1]-=vp_sign(f->mirror,1)*fy;}
+    else{const GfsVarPressureState*sj=vp_cyl_state(w,s,j);ext+=fx*vp_sign(f->mirror,0)*sj->v[0]+fy*vp_sign(f->mirror,1)*sj->v[1];}
+   }
+  }
+ }
+ free(foff);free(pq);
+ vp_visc_external=(double)ext;for(int d=0;d<4;d++)vp_wall_force[d]=(double)fw[d];
+ if(bound>0)a->dt=fmin(a->dt,1/bound);
+ if(report>0){static long ev=0;if(ev++%report==0)fprintf(stderr,"[WALL_FORCE] viscous %.9e %.9e pressure %.9e %.9e\n",vp_wall_force[0],vp_wall_force[1],vp_wall_force[2],vp_wall_force[3]);}
+ return 1;
+}

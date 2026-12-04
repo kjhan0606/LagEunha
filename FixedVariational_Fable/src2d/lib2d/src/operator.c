@@ -251,14 +251,14 @@ static int vp_closure(GfsVarPressureWorkspace*w,GfsVarPressureState*s,GfsVarPres
     fprintf(stderr,"[RT clearance reuse]\n");
   }
   for(int i=0;i<n;i++){ w->cap[i]=1;w->oldW[i]=s[i].W;s[i].fraction=s[i].W;s[i].fraction_valid=1; }
-  if(!vp_geometry(w,s,w->oldW)){a->failure=4;return 0;}
+  if(!vp_geometry(w,s,w->oldW)){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4] clearance geometry\n");a->failure=4;return 0;}
   w->clearance_certified=1;
   for(int i=0;i<n;i++){
    const double V=w->mesh.geometry[i].V;
-   if(!(V>0 && isfinite(V))){a->failure=4;return 0;}
+   if(!(V>0 && isfinite(V))){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4] V cell %d of %d V=%g x %g %g\n",i,n,V,s[i].x[0],s[i].x[1]);a->failure=4;return 0;}
    double P;
    if(w->extensive_energy){
-    if(!(s[i].U>0 && isfinite(s[i].U))){a->failure=4;return 0;}
+    if(!(s[i].U>0 && isfinite(s[i].U))){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4] U cell %d of %d U=%g x %g %g\n",i,n,s[i].U,s[i].x[0],s[i].x[1]);a->failure=4;return 0;}
     P=(w->c.gamma-1)*s[i].U/V;
     s[i].K=P*pow(V/s[i].m,w->c.gamma);
    }else{
@@ -353,6 +353,9 @@ GfsVarPressureWorkspace*gfs_var_pressure_create(const GfsVarPressureConfig*c){
   if(!w->visc || !w->dye || !w->dye_rate){gfs_var_pressure_destroy(w);return NULL;}
   for(int i=0;i<c->n;i++)w->dye[i]=NAN;
  }
+ {const char*nu_text=getenv("GFS_VAR_VISCOSITY_NU");      /* kinematic viscosity for a mesh with a solid body (vp_viscosity_open.inc) */
+  if(nu_text&&*nu_text&&!w->visc&&!gfs_var_pressure_create_inviscid){const double nu=strtod(nu_text,NULL);
+   if(nu>0&&isfinite(nu)){w->re_diff=nu;w->re_budget=.000125;w->visc=calloc(c->n,sizeof(*w->visc));if(!w->visc){gfs_var_pressure_destroy(w);return NULL;}}}}
  w->mesh.cell=calloc(c->n,sizeof(*w->mesh.cell));w->mem=calloc((size_t)c->n*26,sizeof(double));
  w->near=malloc(c->n*sizeof(int));w->mirror=malloc(c->n*sizeof(int));w->active=malloc(c->n);
  w->cx=calloc(c->n,sizeof(*w->cx));w->px=calloc(c->n,sizeof(*w->px));
@@ -493,6 +496,7 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
 #include "vp_re_scalar.inc"
 
 #include "original_wall.inc"
+#include "vp_viscosity_open.inc"
 #include "gravity.inc"
 #include "face_response.inc"
 
