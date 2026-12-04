@@ -55,7 +55,13 @@ static int gfs_vp_cylinder_contact(int n,GfsVarPressureState*s,double*change,int
 }
 /* Recompute the same closure after restart/entry/exit without advancing time.
  * Initial t=0 data retain their standard uniform rho/P and fixed polygon. */
+/* FIX 2026-12-04 (found by Fable's review): this refresh evaluates the operator before the stepper is entered; the
+ * library caches each switch at its first use, so the adopted defaults must be installed here as well. Without this
+ * every cylinder run had the switches missing from its environment file at their library defaults (no head-on
+ * repulsion GFS_VAR_AV_SQUEEZE=2, no GFS_VAR_HEAT_EXACT). */
+static void gfs_var_adopted_defaults(void);
 static int gfs_vp_cylinder_refresh(SimParameters*s,double t){
+ gfs_var_adopted_defaults();
  /* Cylinder/material_boundary.inc (prebuilt libcyl.a) calls this once at start-up for the restart state and
   * afterwards only after entry/exit events. */
  static int gfs_material_cylinder_handoff=-1;gfs_material_cylinder_handoff++;

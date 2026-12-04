@@ -205,15 +205,19 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  double H=0,worst=0;int N=1,Lmax=0,ticks=0;long nfine=0;
  /* GFS_VAR_BLOCK_REGION=K: local ticks. Patch = cells with a finer level + K rings; the cells within K - G rings
   * (GFS_VAR_BLOCK_GUARD=G, default 2 as in 1D and 3D) take the ticks, the outer G rings are evaluated with the patch but held. */
- static int rreq=-1,guard=-1;
- if(rreq<0){const char*e=getenv("GFS_VAR_BLOCK_REGION"),*q=getenv("GFS_VAR_BLOCK_GUARD");rreq=e?atoi(e):0;guard=q?atoi(q):2;if(guard<0)guard=0;if(guard>rreq)guard=rreq;}
+ static int rreq=-1,guard=-1,ron=0,pair=0;
+ if(rreq<0){const char*e=getenv("GFS_VAR_BLOCK_REGION"),*q=getenv("GFS_VAR_BLOCK_GUARD"),*pp=getenv("GFS_VAR_BLOCK_PAIR");rreq=e?atoi(e):0;guard=q?atoi(q):2;if(guard<0)guard=0;if(guard>rreq)guard=rreq;
+  /* GFS_VAR_BLOCK_PAIR=1 (EXPERIMENT, user 2026-12-04: "not the whole patch, only the pair"): the cells whose own
+   * bound is below the macro step are the only ones evaluated and ticked (no rings, no reach, no level limit); what
+   * their neighbours give them beyond the pair operator is the slow part (whole - patch), held over the macro step. */
+  ron=rreq>=1;pair=ron&&pp&&!strcmp(pp,"1");if(pair){rreq=0;guard=0;}}
  int sel=0,seljump=0;double selcost=1;
  /* The slow part is evaluated when the whole-mesh operator has physics that the patch operator has not: physical
   * viscosity / conduction / dye (scalar) or gravity in the kicks. Otherwise whole - patch is only the truncation of
   * the patch at its guard rings, which the guard rings make negligible, and the two extra patch evaluations are not
   * spent (GFS_VAR_BLOCK_SLOW=1 forces them). Same rule in 3D. */
  static int slow_env=-2;if(slow_env==-2){const char*z=getenv("GFS_VAR_BLOCK_SLOW");slow_env=z?(atoi(z)!=0):-1;}
- const int slow_on=slow_env>=0?slow_env:(scalar||(has_gravity&&!dg));
+ const int slow_on=slow_env>=0?slow_env:(pair||scalar||(has_gravity&&!dg));
  if(ok){
   for(int i=0;i<n;i++){bg[i]=HUGE_VAL;if(gm>0&&!dg&&!(skip&&skip[i])){
    const double dx=b[i].x[0]-cx,dy=b[i].x[1]-cy,q=dx*dx+dy*dy+eps*eps;bg[i]=eta/sqrt(gm/(q*sqrt(q)));}
@@ -225,6 +229,9 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   if(ldexp(H,-Lmax)>hb)H=ldexp(hb,Lmax);
   N=1<<Lmax;
   for(int i=0;i<n;i++){int L=0;if(!(skip&&skip[i]))while(L<Lmax&&ldexp(H,-L)>bound[i]*shrink)L++;lev[i]=L;}
+  {static int hist=-1;if(hist<0)hist=getenv("GFS_VAR_BLOCK_HIST")!=NULL;      /* DIAGNOSTIC: cells per level of the top step */
+   if(hist){long hc[13]={0};for(int i=0;i<n;i++)if(!(skip&&skip[i]))hc[lev[i]<12?lev[i]:12]++;
+    fprintf(stderr,"[BLOCK_HIST] top step %.6g tick %.6g levels %d cells",H,ldexp(H,-Lmax),Lmax);for(int L=0;L<=Lmax&&L<13;L++)fprintf(stderr," %ld",hc[L]);fprintf(stderr,"\n");}}
   /* CHOICE OF THE MACRO STEP (2026-11-30; one rule in 1D, 2D and 3D). Candidates H_j = H/2^j, j = 0..Lmax-1, all
    * with the same finest tick h_f. With a patch, a macro step H_j costs one whole-mesh evaluation and N_j - 1 patch
    * evaluations (N_j = 2^(Lmax-j)); whole-mesh ticks cost N_j evaluations for any j. The candidate with the least
@@ -236,7 +243,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    * patch operator); without the switch a mesh with the solid body takes whole-mesh steps as before */
   static int solid=-1;if(solid<0){const char*e=getenv("GFS_VAR_BLOCK_SOLID");solid=e&&!strcmp(e,"1");}
   gfs_vp_region_solid=cyl&&solid;
-  if(rreq>=1&&Lmax>0&&!(vp>0)&&(!cyl||solid)){
+  if(ron&&Lmax>0&&!(vp>0)&&(!cyl||solid)){
    int *lv=malloc((size_t)n*sizeof(int)),*dq=malloc((size_t)2*n*sizeof(int));unsigned char*sd=malloc((size_t)n);
    double *sig=malloc((size_t)n*sizeof(double));
    double best=.9*N;int bj=-1;
@@ -245,8 +252,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     * inside the macro step); together with the level limit this is one integer field that falls by one per ring. */
    const int have_sig=sig&&gfs_var_cell_signal(w,sig);
    #define GFS_VP_SEED(J,OUT) do{const double Hj=ldexp(H,-(J));for(int i=0;i<n;i++){int v=lev[i]>(J)?lev[i]-(J):0;\
-     if(v>0&&have_sig&&sig[i]>0){const double rr=c->cfl*Hj/(sig[i]*shrink);const int q=1+(rr<64?(int)rr:64);if(q>v)v=q;}(OUT)[i]=v;}\
-     gfs_var_level_limit(w,(OUT));}while(0)
+     if(v>0&&!pair&&have_sig&&sig[i]>0){const double rr=c->cfl*Hj/(sig[i]*shrink);const int q=1+(rr<64?(int)rr:64);if(q>v)v=q;}(OUT)[i]=v;}\
+     if(!pair)gfs_var_level_limit(w,(OUT));}while(0)
    if(lv&&dq&&sd)for(int j=0;j<Lmax;j++){
     long ns=0;GFS_VP_SEED(j,lv);
     for(int i=0;i<n;i++){sd[i]=lv[i]>0;ns+=sd[i];}
@@ -264,7 +271,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    * bound is then measured again before the next step. GFS_VAR_BLOCK_FALLBACK_TICKS=1 keeps the earlier form (the
    * whole mesh evaluated at 2^Lmax ticks of one macro step with the bounds of its start). */
   static int oldfb=-1;if(oldfb<0){const char*e=getenv("GFS_VAR_BLOCK_FALLBACK_TICKS");oldfb=e&&!strcmp(e,"1");}
-  if(!sel&&rreq>=1&&!oldfb){
+  if(!sel&&ron&&!oldfb){
    H=hb;if(cap>0)H=fmin(H,cap);if(gfs_rk4_step_ceiling>0)H=fmin(H,gfs_rk4_step_ceiling);
    Lmax=0;N=1;for(int i=0;i<n;i++)lev[i]=0;
   }else if(!sel)gfs_var_level_limit(w,lev);

@@ -840,6 +840,71 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   if(!vp_physical_viscosity(w,s,r,a)){free(c);a->failure=13;return 0;}
   if(!vp_re_scalar(w,s,r,a,NULL,NULL)){free(c);a->failure=14;return 0;}
  }
+ /* GFS_VAR_MESH_SPRING=beta0 (2026-12-04, user: a restoring force that removes the offset between the generator and
+  * the centre of mass of its cell; approved as a switch, default off). The term of Hess & Springel (2010, eq. 33):
+  * every cell carries the energy e_i = k_i |c_i - x_i|^2, k_i = beta0 U_i / V_i^(2/D) (D = 2: beta0 P_i/(gamma-1)).
+  * A face of cell i moves with the two generators that define it, normal speed
+  * [(x_j - r).dx_j + (r - x_i).dx_i]/d at the point r, and the centre of mass follows by dc_i = (1/V_i) int (r - c_i) dn dA,
+  * so over a straight face (centre cf, length A, tangent t), with a = cf - c_i, b = x_j - cf, s = c_i - x_i:
+  *   d|s|^2/dx_j = (2/(V d)) [A b (a.s) - (A^3/12) t (t.s)],  d|s|^2/dx_i = -2 s + sum_f (2/(V d)) [A (cf - x_i)(a.s) + (A^3/12) t (t.s)].
+  * Faces on a wall do not move. Forces = -k_i x these gradients (zero sum in a mesh without walls); the work of the
+  * forces of cell i's term is exchanged with the thermal energy of cell i (reversible), so total energy is exact.
+  * The dependence of k_i on the state and of c_i on the weights is not differentiated. The term is small against
+  * the kinetic energy of an approach unless the approach is subsonic: beta0 U (|s|/l)^2 against m u^2/2. */
+ {static double b0=-1;if(b0<0){const char*e=getenv("GFS_VAR_MESH_SPRING");b0=e?atof(e):0;if(!(b0>0))b0=0;}
+  if(b0>0){
+   double (*mf)[2]=calloc((size_t)n,sizeof(*mf)),*mh=calloc((size_t)n,sizeof(double));
+   if(!mf||!mh){free(mf);free(mh);free(c);a->failure=48;return 0;}
+   for(int i=0;i<n;i++){
+    const GfsFvGeometry*g=w->mesh.geometry+i;const double V=g->V;
+    /* GFS_VAR_MESH_SPRING_MODE=1: k_i = beta0 m_i |G_i|^2 (G = fitted velocity gradient): the energy scale of the
+     * relative motion of neighbours instead of the thermal energy, so the restoring frequency is the strain rate of
+     * the flow itself at any Mach number and nothing acts in a uniform flow */
+    static int mode=-1;if(mode<0){const char*e=getenv("GFS_VAR_MESH_SPRING_MODE");mode=e?atoi(e):0;}
+    double k=b0*s[i].P/(gamma-1);
+    if(mode==1){double g2=0;for(int d=0;d<2;d++)for(int e=0;e<2;e++)g2+=w->velocity_gradient[i][d][e]*w->velocity_gradient[i][d][e];k=b0*s[i].m*g2;}
+    /* GFS_VAR_MESH_SPRING_MODE=2: the same scale from the real neighbours only, |G|^2 = sum_f A |v_j - v_i|^2 / sum_f A d^2
+     * (no wall images: a generator resting on the solid has an unbounded fitted gradient; a close pair enters with
+     * its velocity difference, not divided by its distance) */
+    /* GFS_VAR_MESH_SPRING_MODE=3: k = beta0 m <|v_j - v_i|^2> / V^(2/D), the face-weighted mean square velocity
+     * difference to the real neighbours: e_i = beta0 x (relative kinetic energy of the cell) x (|s|/l)^2. No division
+     * by a generator distance, so cells pressed together (on a wall, in a pair) do not raise it. */
+    if(mode==3){double num=0,den=0;
+     for(int q=0;q<g->faces;q++){const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<0||(f->mirror&&j==i))continue;
+      const GfsVarPressureState*sj=j<n?s+j:vp_cyl_state(w,s,j);
+      const double dx=vp_sign(f->mirror,0)*sj->v[0]-s[i].v[0],dy=vp_sign(f->mirror,1)*sj->v[1]-s[i].v[1];
+      num+=f->area*(dx*dx+dy*dy);den+=f->area;}
+     k=den>0?b0*s[i].m*num/(den*V):0;}
+    if(mode==2){double num=0,den=0;
+     for(int q=0;q<g->faces;q++){const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<0||(f->mirror&&j==i))continue;
+      const GfsVarPressureState*sj=j<n?s+j:vp_cyl_state(w,s,j);
+      const double dx=vp_sign(f->mirror,0)*sj->v[0]-s[i].v[0],dy=vp_sign(f->mirror,1)*sj->v[1]-s[i].v[1];
+      num+=f->area*(dx*dx+dy*dy);den+=f->area*f->distance*f->distance;}
+     k=den>0?b0*s[i].m*num/den:0;}
+    if(!(k>0))continue;
+    const double sx=g->centroid[0],sy=g->centroid[1];
+    double gi[2]={-2*sx,-2*sy},stiff=1;
+    for(int q=0;q<g->faces;q++){
+     const GfsFvNativeFace*f=g->face+q;const int j=f->j;
+     if(j<0||(f->mirror&&j==i))continue;      /* solid body or reflecting wall: the face does not move */
+     const double A=f->area,d=f->distance,tx=-f->normal[1],ty=f->normal[0];
+     const double ax=f->centroid[0]-sx,ay=f->centroid[1]-sy,as=ax*sx+ay*sy,ts=tx*sx+ty*sy,q3=A*A*A/12,pre=2/(V*d);
+     const double gj[2]={pre*(A*(f->r[0]-f->centroid[0])*as-q3*tx*ts),pre*(A*(f->r[1]-f->centroid[1])*as-q3*ty*ts)};
+     gi[0]+=pre*(A*f->centroid[0]*as+q3*tx*ts);gi[1]+=pre*(A*f->centroid[1]*as+q3*ty*ts);
+     stiff+=pre*q3*hypot(sx,sy)/d;      /* rotation of a close pair swings its face: the stiff direction */
+     if(j<n){
+      const double sg0=vp_sign(f->mirror,0),sg1=vp_sign(f->mirror,1);
+      mf[j][0]-=sg0*k*gj[0];mf[j][1]-=sg1*k*gj[1];
+      mh[i]+=k*(gj[0]*sg0*s[j].v[0]+gj[1]*sg1*s[j].v[1]);
+     }
+    }
+    mf[i][0]-=k*gi[0];mf[i][1]-=k*gi[1];mh[i]+=k*(gi[0]*s[i].v[0]+gi[1]*s[i].v[1]);
+    VP_DT(w->c.cfl*2/sqrt(2*k*stiff/s[i].m));
+   }
+   for(int i=0;i<n;i++){r[i].force[0]+=mf[i][0];r[i].force[1]+=mf[i][1];c[i].cov_work-=mh[i];}
+   free(mf);free(mh);
+  }
+ }
  vp_J(w,w->kd,w->vd);
  long double power=0,scale=0,energy=0;
  /* 2026-12-02: the per-cell part in parallel (covariant work, rates, step bounds); the sums of the power identity, the
