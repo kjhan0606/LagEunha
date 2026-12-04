@@ -24,6 +24,76 @@ static int vp_re_reverse_face(const GfsVarPressureWorkspace*w,const GfsVarPressu
  return 0;
 }
 static int *vp_re_kix=NULL;   /* kept-face index of every slot during one call (2026-12-02) */
+/* PARALLEL FORM OF gfs_material_dye_fct (2026-12-05). The limiter of gfs_material_dye_fct.h ran serially (9 % of the
+ * wall time of a 256^2 KH step on 16 threads). Same arithmetic, expression by expression: the face terms are computed
+ * per face, every cell gathers the terms of its faces through the incidence lists (ascending kept-face index = the
+ * order of the serial loop over the faces), minima are exact in any order, and the two statistics that are sums are
+ * added serially. Bitwise the result of the serial routine; used when the incidence lists exist. */
+static int vp_dye_fct_par(int n,int nf,const int*pair,const GfsMaterialDiffFace*f,const GfsMaterialDiffFlux*flux,
+ const double*mass,const double*c,double budget,double*dt,double*rate,GfsDyeFctStats*stats){
+ if(n<1||nf<1||!pair||!f||!flux||!mass||!c||!dt||!rate||!stats||!(budget>0)||!isfinite(budget)||!(*dt>0)||!isfinite(*dt))return 0;
+ double *a=malloc((size_t)n*6*sizeof(double)),*low=malloc((size_t)nf*sizeof(double)),*Kf=malloc((size_t)nf*sizeof(double)),*Ff=malloc((size_t)nf*sizeof(double));
+ int ok=0,bad=0;
+ if(!a||!low||!Kf||!Ff)goto done;
+ #pragma omp parallel for schedule(static) reduction(|:bad)
+ for(int i=0;i<n;i++)if(!(mass[i]>0)||!isfinite(mass[i])||!isfinite(c[i])||c[i]<-256*DBL_EPSILON||c[i]>1+256*DBL_EPSILON)bad=1;
+ if(bad)goto done;
+ #pragma omp parallel for schedule(static) reduction(|:bad)
+ for(int k=0;k<nf;k++){
+  int i=pair[2*k],j=pair[2*k+1];if(i<0||j<0||i>=n||j>=n||i==j){bad=1;continue;}
+  double dn=f[k].d[0]*f[k].n[0]+f[k].d[1]*f[k].n[1];
+  if(!(dn>0)||!(f[k].area>0)||!(f[k].rho[0]>0)||!(f[k].rho[1]>0)||!(f[k].diff>=0)){bad=1;continue;}
+  double K=f[k].area*.5*(f[k].rho[0]+f[k].rho[1])*f[k].diff/dn;
+  if(!isfinite(K)||!isfinite(flux[k].dye)){bad=1;continue;}
+  Kf[k]=K;low[k]=K*(c[j]-c[i]);
+ }
+ if(bad)goto done;
+ #pragma omp parallel for schedule(static)
+ for(int t=0;t<n;t++){double a0=0,a1=0,a2=0,a3=0;
+  for(long q=vp_io[t];q<vp_io[t+1];q++){const int k=vp_re_kix[vp_inc[q]>>2];if(k<0)continue;
+   const double L=low[k],A=flux[k].dye-L;
+   if(pair[2*k]==t){a0+=L;a1+=Kf[k]/mass[t];a2+=fmax(A,0);a3+=fmax(-A,0);}
+   else{a0-=L;a1+=Kf[k]/mass[t];a2+=fmax(-A,0);a3+=fmax(A,0);}}
+  a[6*t]=a0;a[6*t+1]=a1;a[6*t+2]=a2;a[6*t+3]=a3;}
+ double stability=*dt;
+ #pragma omp parallel for schedule(static) reduction(min:stability)
+ for(int i=0;i<n;i++)if(a[6*i+1]>0)stability=fmin(stability,1/a[6*i+1]);
+ double H=fmin(budget,stability);
+ if(!(H>0)||!isfinite(H))goto done;
+ memset(stats,0,sizeof(*stats));stats->alpha_min=1;stats->trial_min=HUGE_VAL;stats->trial_max=-HUGE_VAL;
+ #pragma omp parallel for schedule(static) reduction(|:bad)
+ for(int i=0;i<n;i++){
+  double cl=c[i]+H*a[6*i]/mass[i];if(!isfinite(cl)||cl< -256*DBL_EPSILON||cl>1+256*DBL_EPSILON){bad=1;continue;}
+  double up=mass[i]*fmax(0,1-cl)/H,down=mass[i]*fmax(0,cl)/H;
+  a[6*i+4]=a[6*i+2]>0?fmin(1,up/a[6*i+2]):1;
+  a[6*i+5]=a[6*i+3]>0?fmin(1,down/a[6*i+3]):1;
+ }
+ if(bad)goto done;
+ {int limited=0;double amin=1;
+ #pragma omp parallel for schedule(static) reduction(+:limited) reduction(min:amin)
+ for(int k=0;k<nf;k++){
+  int i=pair[2*k],j=pair[2*k+1];double A=flux[k].dye-low[k];
+  double alpha=A>=0?fmin(a[6*i+4],a[6*j+5]):fmin(a[6*i+5],a[6*j+4]);
+  Ff[k]=alpha==1?flux[k].dye:low[k]+alpha*A;
+  if(alpha<1)limited++;
+  amin=fmin(amin,alpha);
+ }
+ stats->limited=limited;stats->alpha_min=amin;}
+ for(int k=0;k<nf;k++){stats->removed_abs+=fabs(flux[k].dye-Ff[k]);stats->high_abs+=fabs(flux[k].dye);}
+ {double tmin=HUGE_VAL,tmax=-HUGE_VAL;
+ #pragma omp parallel for schedule(static) reduction(min:tmin) reduction(max:tmax) reduction(|:bad)
+ for(int t=0;t<n;t++){double rt=0;
+  for(long q=vp_io[t];q<vp_io[t+1];q++){const int k=vp_re_kix[vp_inc[q]>>2];if(k<0)continue;
+   if(pair[2*k]==t)rt+=Ff[k];else rt-=Ff[k];}
+  rate[t]=rt;
+  double trial=c[t]+H*rt/mass[t];tmin=fmin(tmin,trial);tmax=fmax(tmax,trial);
+  if(!isfinite(trial)||trial< -256*DBL_EPSILON||trial>1+256*DBL_EPSILON)bad=1;
+ }
+ stats->trial_min=tmin;stats->trial_max=tmax;}
+ if(bad)goto done;
+ stats->stability_dt=stability;*dt=H;ok=1;
+ done:free(a);free(low);free(Kf);free(Ff);return ok;
+}
 static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a,const double*lambda,const unsigned*period){
  if(!(w->re_diff>0))return 1;
@@ -181,7 +251,9 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  double*concentration=malloc((size_t)n*sizeof(double));if(!concentration)goto done;
  for(int i=0;i<n;i++)concentration[i]=w->dye_origin?w->dye_origin[i]:w->dye[i];
  double validity=lambda?1:physical_dt;GfsDyeFctStats fs;
- int bounded=gfs_material_dye_fct(n,nf,pair,faces,flux,mass,concentration,lambda?1:w->re_budget,&validity,w->dye_rate,&fs);
+ static int dser=-1;if(dser<0){const char*e=getenv("GFS_VAR_SERIAL_DYE");dser=e&&!strcmp(e,"1");}      /* =1: the serial routine */
+ int bounded=(vp_re_kix&&!dser)?vp_dye_fct_par(n,nf,pair,faces,flux,mass,concentration,lambda?1:w->re_budget,&validity,w->dye_rate,&fs)
+  :gfs_material_dye_fct(n,nf,pair,faces,flux,mass,concentration,lambda?1:w->re_budget,&validity,w->dye_rate,&fs);
  free(concentration);
  if(!bounded||(lambda&&validity<1-1e-12))goto done;
  if(!lambda){w->re_dt=fmin(physical_dt,fs.stability_dt);a->dt=fmin(a->dt,w->re_dt);}

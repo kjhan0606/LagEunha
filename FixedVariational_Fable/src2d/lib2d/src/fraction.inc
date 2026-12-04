@@ -54,14 +54,28 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
      * The entries for generator k and for each neighbour o are summed as vectors with the acoustic part
      * A_e n_e/2 (the own-cell compensation is a cancellation, not a sum of magnitudes); generators two
      * rings away enter by magnitude. */
-    #pragma omp parallel if(n>1024)
+    /* DETERMINISTIC SUM (2026-12-05). The contributions to om2 of other cells were added with "omp atomic" from a
+     * dynamically scheduled loop, so their order (and the last bits of the coupled step bound, then of the step and of
+     * the whole run) changed from run to run. Now every cell writes its contributions into its own slots, each target
+     * cell gets the list of the slots addressed to it, sorted by slot index (= the order of the serial loop), and sums
+     * them in that order: parallel, the same bits for any number of threads and equal to the serial loop. */
     {
-        int cap=0,*bl=NULL;double *bc=NULL;
-        #pragma omp for schedule(dynamic,256)
-        for(int k=0;k<n;k++){
-            int need=1,cnt=0;
+        static long *cq_off=NULL,cq_cap=0;static int *cq_cnt=NULL,*cq_ts=NULL,*cq_b=NULL,*cq_l=NULL,cq_n=0;static double *cq_v=NULL;
+        if(cq_n<n){free(cq_off);free(cq_cnt);free(cq_ts);cq_off=malloc((size_t)(n+1)*sizeof(long));cq_cnt=malloc((size_t)n*sizeof(int));cq_ts=malloc((size_t)(n+2)*sizeof(int));
+            cq_n=cq_off&&cq_cnt&&cq_ts?n:0;if(!cq_n){free(start);free(inc);free(K);free(L);free(R);return 0;}}
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int k=0;k<n;k++){int need=1;
             for(int a=start[k];a<start[k+1];a++){const SharedEdge ed=g->edge[inc[a]];const int o=ed.i==k?ed.j:ed.i;need+=1+start[o+1]-start[o];}
-            if(need>cap){cap=2*need+64;bl=realloc(bl,(size_t)cap*sizeof(int));bc=realloc(bc,(size_t)cap*sizeof(double));}
+            cq_cnt[k]=need;}
+        cq_off[0]=0;for(int k=0;k<n;k++)cq_off[k+1]=cq_off[k]+cq_cnt[k];
+        const long tot=cq_off[n];
+        if(tot>=2147483647L){free(start);free(inc);free(K);free(L);free(R);return 0;}
+        if(cq_cap<tot){free(cq_b);free(cq_l);free(cq_v);const long cap=tot+tot/4+1024;
+            cq_b=malloc((size_t)cap*sizeof(int));cq_l=malloc((size_t)cap*sizeof(int));cq_v=malloc((size_t)cap*sizeof(double));
+            cq_cap=cq_b&&cq_l&&cq_v?cap:0;if(!cq_cap){free(start);free(inc);free(K);free(L);free(R);return 0;}}
+        #pragma omp parallel for schedule(dynamic,256) if(n>1024)
+        for(int k=0;k<n;k++){
+            int cnt=0;int*const bl=cq_b+cq_off[k];double*const bc=cq_v+cq_off[k];
             const double Gk=gamma*s[k].P/s[k].V;double Rk=0,hk=0,self[2]={0,0};
             #define CQ_EMIT(l,cv) do{bl[cnt]=(l);bc[cnt]=(cv);Rk+=bc[cnt]/sqrt(s[bl[cnt]].m);cnt++;}while(0)
             for(int a=start[k];a<start[k+1];a++){const SharedEdge ed=g->edge[inc[a]];hk+=ed.f->area/(2*ed.f->distance);}
@@ -92,13 +106,26 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
             }
             CQ_EMIT(k,hypot(self[0],self[1]));
             #undef CQ_EMIT
-            for(int q=0;q<cnt;q++){
-                const double add=Gk*bc[q]*Rk/sqrt(s[bl[q]].m);
-                #pragma omp atomic
-                vp_coupled_om2[bl[q]]+=add;
-            }
+            for(int q=0;q<cnt;q++)bc[q]=Gk*bc[q]*Rk/sqrt(s[bl[q]].m);
+            cq_cnt[k]=cnt;
         }
-        free(bl);free(bc);
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int i=0;i<n+2;i++)cq_ts[i]=0;
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int k=0;k<n;k++)for(int q=0;q<cq_cnt[k];q++){
+            #pragma omp atomic
+            cq_ts[cq_b[cq_off[k]+q]+2]++;}
+        for(int i=0;i<n;i++)cq_ts[i+2]+=cq_ts[i+1];
+        #pragma omp parallel for schedule(static) if(n>1024)
+        for(int k=0;k<n;k++)for(int q=0;q<cq_cnt[k];q++){int p;
+            #pragma omp atomic capture
+            p=cq_ts[cq_b[cq_off[k]+q]+1]++;
+            cq_l[p]=(int)(cq_off[k]+q);}
+        #pragma omp parallel for schedule(dynamic,256) if(n>1024)
+        for(int i=0;i<n;i++){int*l=cq_l+cq_ts[i];const int m=cq_ts[i+1]-cq_ts[i];double sum=0;
+            for(int x=1;x<m;x++){const int v=l[x];int y=x-1;while(y>=0&&l[y]>v){l[y+1]=l[y];y--;}l[y+1]=v;}
+            for(int x=0;x<m;x++)sum+=cq_v[l[x]];
+            vp_coupled_om2[i]=sum;}
     }
     /* GFS_VAR_COUPLED_DIAG=1 (2026-12-03): DIAGNOSTIC, no effect on the evolution. For the cell with the largest
      * coupled frequency, print each face: neighbour, d, d/sqrt(V), area, K, lever L = |n/2 - c/d| and the offset

@@ -431,7 +431,11 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     if(de!=0){Ust[i]-=de;cur[i].U=Ust[i]+.5*hf*eprev[i];for(int d=0;d<2;d++)cur[i].v[d]=vh[i][d]+.5*hf*ah[i][d];
      if(!(cur[i].U>0)){ok=0;bad=i;why=3;break;}}
    }
-   if(ok&&!gfs_vp_cylinder_boundary(cyl,w,cur,gfs_rk4_context_time+k*hf)){ok=0;why=8;}
+   /* 2026-12-05: the boundary samples of the whole mesh are rebuilt only when the whole mesh is evaluated next (or the
+    * step ends). A patch has no exterior slots, so the rebuild at every patch tick (a serial pass over all cells, 24 %
+    * of the wall time of the Re 20 cylinder) changed nothing that was used. GFS_VAR_CYL_BOUNDARY_EVERY_TICK=1: as before. */
+   {static int every=-1;if(every<0){const char*e=getenv("GFS_VAR_CYL_BOUNDARY_EVERY_TICK");every=e&&!strcmp(e,"1");}
+    if(ok&&(every||!(patch&&k<N))&&!gfs_vp_cylinder_boundary(cyl,w,cur,gfs_rk4_context_time+k*hf)){ok=0;why=8;}}
    if(!ok)break;
   }
   gfs_vp_prescribe(n,skip,b,cur,k*hf);

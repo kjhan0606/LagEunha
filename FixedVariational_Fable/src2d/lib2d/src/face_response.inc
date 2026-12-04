@@ -506,13 +506,29 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   * (slot foff[i]+k); the sums into the drive and the force of a neighbour are then replayed in the serial order, so the
   * result is bitwise that of the serial loop below. Own-cell quantities (heat, bounds, covariant work) stay in the
   * loop. GFS_VAR_SERIAL_RHS=1 uses the serial loop. */
- int rhs_par=n>2048&&!baud&&!sq_x&&!pair_ledger&&!vp_material_slip()&&!vp_mnm_mode();
+ /* 2026-12-05: the squeeze excess (sq_x, adopted default since 2026-12-03) no longer forces the serial loop: its records
+  * are per face slot (sq_off[i]+k) and per cell (sq_l[i]) of the cell that owns the iteration, and the squeeze factor
+  * of the last call is thread local. With it the parallel loop had been off in every run of the adopted default. */
+ int rhs_par=n>2048&&!baud&&!pair_ledger&&!vp_material_slip()&&!vp_mnm_mode();
  {static int sr=-1;if(sr<0){const char*e=getenv("GFS_VAR_SERIAL_RHS");sr=e&&!strcmp(e,"1");}if(sr)rhs_par=0;}
  long*foff=NULL;double*pd=NULL,*pf=NULL;unsigned char*symf=NULL;
+ /* 2026-12-05: walls and exterior samples in the parallel loop too (the cylinder runs used ~2 of 16 cores). A boundary
+  * face has no neighbour cell to write into; what it adds to the sums of the whole mesh (external power, wall force,
+  * wall heat) is recorded per boundary face (bq, VP_BQ doubles each) and added afterwards in the serial order. Needs
+  * the incidence lists. bo[i] = index of the first boundary face of cell i. */
+ #define VP_BQ 18
+ int rhs_bnd=0;long*bo=NULL;double*bq=NULL;
  if(rhs_par){
   foff=malloc((size_t)(n+1)*sizeof(long));
   if(foff){foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;
-   if(vp_inc_ok){if(vp_has_ext||vp_has_wall)rhs_par=0;}
+   if(vp_inc_ok){if(vp_has_ext||vp_has_wall){
+     bo=malloc((size_t)(n+1)*sizeof(long));
+     if(bo){
+      #pragma omp parallel for schedule(static)
+      for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;long m=0;for(int k=0;k<g->faces;k++)if(g->face[k].j<0||g->face[k].j>=n)m++;bo[i+1]=m;}
+      bo[0]=0;for(int i=0;i<n;i++)bo[i+1]+=bo[i];
+      bq=calloc((size_t)(VP_BQ*bo[n]+1),sizeof(double));}
+     if(bo&&bq)rhs_bnd=1;else rhs_par=0;}}
    else{int any=0;
     #pragma omp parallel for schedule(static) reduction(|:any)
     for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;for(int k=0;k<g->faces;k++)if(g->face[k].j<0||g->face[k].j>=n)any=1;}
@@ -521,6 +537,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   if(rhs_par){pd=calloc((size_t)foff[n]+1,sizeof(double));pf=calloc(10*(size_t)foff[n]+1,sizeof(double));symf=calloc((size_t)foff[n]+1,1);
    if(!pd||!pf||!symf)rhs_par=0;}
  }
+ if(!rhs_par){free(bo);free(bq);bo=NULL;bq=NULL;rhs_bnd=0;}
  if(rhs_par){
   static int wa_h=-1;if(wa_h<0){const char*e=getenv("GFS_VAR_WALL_APPROACH");wa_h=!(e&&!strcmp(e,"0"));}
   static double hfac_h=-1;if(hfac_h<0){const char*e=getenv("GFS_VAR_HESSIAN_BOUND_FACTOR");hfac_h=e?atof(e):1;if(!(hfac_h>0))hfac_h=1;}
@@ -533,8 +550,10 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
  for(int i=0;i<n;i++){
   const GfsFvGeometry*g=w->mesh.geometry+i;const double rho=s[i].m/s[i].V,cs=sqrt(gamma*s[i].P/rho);
   double av_bound=0,hs_om2=hess&&!vp_bound_coupled()?gamma*s[i].P/s[i].V*hs_self[i]*hs_S[i]/sqrt(s[i].m):0;
+  long bi=rhs_bnd?bo[i]:0;
   for(int k=0;k<g->faces;k++){
    const GfsFvNativeFace*f=g->face+k;const int j=f->j;const long sl=foff[i]+k;
+   double*const B=(rhs_bnd&&(j<0||j>=n))?bq+VP_BQ*(bi++):NULL;
    const double A=f->area,d=f->distance,dp=face_dp(g,f,c+i),pface=s[i].P+dp;
    const GfsVarPressureState*sj=j<0?s+i:vp_cyl_state(w,s,j);
    double g0=0,uint_n=0,mu=0,csj=sqrt(gamma*sj->P*sj->V/sj->m);
@@ -554,6 +573,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
      }
     }else{
     pd[sl]=coeff*pface;
+    if(j>=n){B[15]=coeff*sj->P;w->pw[i]+=coeff*sj->P;}
     }
     c[i].impedance_diag+=2*coeff/d*.5*(rho*cs+sj->m/sj->V*csj);
    }
@@ -570,6 +590,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
      const double owned=A*pfx*z/d, other=A*pfx*(f->r[t]-z)/d;
      pf[10*sl+2+t]=owned;
      pf[10*sl+4+t]=vp_sign(f->mirror,t)*other;
+     if(j>=n){const double applied=A*sj->P*z/d;B[16+t]=applied;B[t]=other*sj->v[t]+applied*v;}
      g0+=(z*v+(f->r[t]-z)*vp_sign(f->mirror,t)*sj->v[t])/d;
      mu+=(vp_sign(f->mirror,t)*sj->v[t]-v)*nt;
     }else mu-=2*v*nt;
@@ -590,14 +611,18 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
    av_bound+=deriv*(1/s[i].m+1/sqrt(s[i].m*sj->m));
    for(int t=0;t<2;t++){
     double force=-av*A*f->normal[t];pf[10*sl+6+t]=force;
+    if(B){if(j<0)B[8+t]=force;else B[2+t]=force*s[i].v[t];}
    }
    r[i].heat+=heat;
+   if(B){if(j<0)B[12]=heat;else B[4]=heat;}
    if(vp_av_symmetric()&&mu>0){
     const double qo=vp_cyl_pair_viscosity_open(w,s,i,f,f->centroid,A,cs,csj);
     for(int t=0;t<2;t++){
      double force=qo*A*f->normal[t];pf[10*sl+8+t]=force;symf[sl]=1;
+     if(B){if(j<0)B[10+t]=force;else B[5+t]=force*s[i].v[t];}
     }
     const double ho=vp_share*qo*A*mu;r[i].heat+=ho;
+    if(B){B[14]=1;if(j<0)B[13]=ho;else B[7]=ho;}
    }
    if(j>=0)a->pair_ratio=fmax(a->pair_ratio,fabs(s[i].W-sj->W)/(d*d));
    if(!hess)VP_DT(w->c.cfl*d/(cs+csj+4*comp+fabs(mu)));
@@ -642,6 +667,12 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
     if(role&1){
      if(dr)c[t].drive+=pd[sl];
      if(role==3&&dr)c[t].drive-=pd[sl];
+     if(rhs_bnd&&(j<0||j>=n)){      /* boundary face of cell t: the index of its record = bo[t] + boundary faces before it */
+      long bi=bo[t];{const GfsFvGeometry*gt=w->mesh.geometry+t;const int kk=(int)(sl-vp_fo[t]);for(int q=0;q<kk;q++)if(gt->face[q].j<0||gt->face[q].j>=n)bi++;}
+      const double*B=bq+VP_BQ*bi;
+      if(j>=n)c[t].drive-=B[15];
+      for(int d=0;d<2;d++){r[t].force[d]-=pf[10*sl+d];if(j>=n){r[t].force[d]+=pf[10*sl+2+d];r[t].force[d]-=B[16+d];}}
+     }else
      for(int d=0;d<2;d++){r[t].force[d]-=pf[10*sl+d];r[t].force[d]+=pf[10*sl+2+d];if(role==3)r[t].force[d]+=pf[10*sl+4+d];}
      for(int d=0;d<2;d++)r[t].force[d]+=pf[10*sl+6+d];
      if(symf[sl])for(int d=0;d<2;d++)r[t].force[d]+=pf[10*sl+8+d];
@@ -662,6 +693,14 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
     if(symf[sl])for(int t=0;t<2;t++)r[i].force[t]+=pf[10*sl+8+t];
    }
   }
+  if(rhs_bnd)for(int i=0;i<n;i++){if(bo[i+1]==bo[i])continue;      /* sums of the whole mesh, in the order of the serial loop */
+   const GfsFvGeometry*g=w->mesh.geometry+i;long bi=bo[i];
+   for(int k=0;k<g->faces;k++){const int j=g->face[k].j;if(j>=0&&j<n)continue;const double*B=bq+VP_BQ*(bi++);
+    if(j>=n){w->boundary.external_faces++;external-=B[0];external-=B[1];external_av+=B[2];external_av+=B[3];external_av+=B[4];
+     if(B[14]!=0){external_av+=B[5];external_av+=B[6];external_av+=B[7];}}
+    else{w->boundary.wall_faces++;w->boundary.wall_av_force[0]+=B[8];w->boundary.wall_av_force[1]+=B[9];w->boundary.wall_heat+=B[12];
+     if(B[14]!=0){w->boundary.wall_av_force[0]+=B[10];w->boundary.wall_av_force[1]+=B[11];w->boundary.wall_heat+=B[13];}}
+   }}
  }else
  for(int i=0;i<n;i++){
   const GfsFvGeometry*g=w->mesh.geometry+i;const double rho=s[i].m/s[i].V,cs=sqrt(gamma*s[i].P/rho);
@@ -779,7 +818,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   else if(hess&&hs_om2>0){if(hfac<1e6)VP_DT(hfac*2*w->c.cfl/sqrt(hs_om2));BAUD(2,2*w->c.cfl/sqrt(hs_om2),i,-1,0,sqrt(hs_om2));}}
   if(av_bound>0){VP_DT(1/av_bound);BAUD(3,1/av_bound,i,-1,0,av_bound);}
  }
- free(foff);free(pd);free(pf);free(symf);
+ free(foff);free(pd);free(pf);free(symf);free(bo);free(bq);
  if(baud){double pm=1e300;int pi=-1,pj=-1;
   for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;if(f->j>i&&f->j<n){double q=f->distance/sqrt(.5*(s[i].V+s[f->j].V));if(q<pm){pm=q;pi=i;pj=f->j;}}}}
   fprintf(stderr,"[BOUND2D] acoustic=%.4g(i=%d d/h=%.3g) kinematic=%.4g(i=%d j=%d d/h=%.4g dv=%.4g) hessian=%.4g(i=%d om=%.4g) av=%.4g(i=%d) min_pair_d/h=%.4g(%d,%d)\n",
