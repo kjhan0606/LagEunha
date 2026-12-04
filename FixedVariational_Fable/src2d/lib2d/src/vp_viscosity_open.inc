@@ -7,7 +7,14 @@
  *     The wall is at rest, so it takes momentum (the drag) and no energy.
  *   exterior sample (j >= n): prescribed state; the force on it is dropped and its power is booked as external power.
  * Q_i = V_i tau_i : G_i >= 0 and sum_i (v_i . F_i + Q_i) = external power exactly.
- * GFS_VAR_VISCOSITY_NU = kinematic viscosity. No conduction and no dye in this form.
+ * GFS_VAR_VISCOSITY_NU = kinematic viscosity. No dye in this form.
+ * HEAT CONDUCTION (2026-12-05, user: "열전도 추가"). Without it the viscous heat of the cells that stay at a no-slip
+ * wall only accumulates (Re 20 cylinder, t = 2.9: entropy +65 %, density 0.55 - 0.67 in the first layer at uniform
+ * pressure). Fourier flux between face neighbours, two-point form (the face is normal to the line of the generators):
+ *   Q_ij = chi (rho_i + rho_j)/2 A (u_j - u_i) / d,   u = P V / ((gamma - 1) m),
+ * antisymmetric by construction (total thermal energy unchanged); the wall is adiabatic; the flux from a prescribed
+ * sample is booked as external power. chi = nu as in the periodic form (vp_re_scalar.inc: one diffusivity), or
+ * chi = gamma nu / Pr with GFS_VAR_PRANDTL = Pr (inf: no conduction). Its explicit bound joins the cell bound.
  * LOCAL TICKS (2026-12-04). A patch of the local ticks is the same open system (prescribed samples around it, wall
  * faces of the solid), so the patch operator evaluates this routine too and the viscous force of a ticked cell is
  * integrated with its ticks. Its explicit diffusion bound is a bound of the cell (thin cells: ~ d^2 / nu), which
@@ -19,7 +26,9 @@ static double *vp_cell_dt;     /* per-cell step bounds of the evaluation (face_r
 static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,GfsVarPressureRate*r,GfsVarPressureAudit*a){
  const int n=w->c.n;const double nu=w->re_diff;vp_visc_external=0;
  if(!(nu>0))return 1;
- static int noslip=-1,report=-1;
+ static int noslip=-1,report=-1;static double prandtl=-1;
+ if(prandtl<0){const char*e=getenv("GFS_VAR_PRANDTL");prandtl=e&&*e?strtod(e,NULL):0;if(!(prandtl>=0))prandtl=0;}
+ const double chi=prandtl>0?w->c.gamma*nu/prandtl:nu,g1=w->c.gamma-1;
  if(noslip<0){const char*e=getenv("GFS_VAR_WALL_NOSLIP");noslip=e&&!strcmp(e,"1");e=getenv("GFS_VAR_WALL_FORCE");report=e?atoi(e):0;}
  long double ext=0,fw[4]={0,0,0,0};int bad=0;
  memset(w->visc,0,(size_t)n*sizeof(*w->visc));
@@ -49,9 +58,9 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
  }
  if(bad)return 0;
  /* face forces in parallel (slot foff[i]+k), then summed into both cells in the serial order */
- long*foff=malloc((size_t)(n+1)*sizeof(long));double*pq=NULL,*lam=calloc((size_t)n,sizeof(double)),*Si=malloc((size_t)n*sizeof(double));
+ long*foff=malloc((size_t)(n+1)*sizeof(long));double*pq=NULL,*lam=calloc((size_t)n,sizeof(double)),*Si=malloc((size_t)n*sizeof(double)),*lamc=calloc((size_t)n,sizeof(double));
  if(foff){foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;pq=malloc(2*(size_t)foff[n]*sizeof(double)+8);}
- if(!foff||!pq||!lam||!Si){free(foff);free(pq);free(lam);free(Si);return 0;}
+ if(!foff||!pq||!lam||!Si||!lamc){free(foff);free(pq);free(lam);free(Si);free(lamc);return 0;}
 #pragma omp parallel for if(n>1024) schedule(static)
  for(int i=0;i<n;i++){
   const GfsFvGeometry*g=w->mesh.geometry+i;const double*b=w->visc[i];double S=0,gx=0,gy=0,Sw=0;
@@ -75,6 +84,12 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
     fw[2]+=s[i].P*f->area*f->normal[0];fw[3]+=s[i].P*f->area*f->normal[1];      /* pressure of the cell on the wall (normal points out of the cell) */
    }else{
     r[i].force[0]+=fx;r[i].force[1]+=fy;
+    if(chi>0){      /* conduction: each side of a face carries half of the flux (a face listed by one side only stays conservative) */
+     const GfsVarPressureState*sj=vp_cyl_state(w,s,j);const int jc=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);
+     const double kf=chi*.5*(s[i].m/s[i].V+sj->m/sj->V)*f->area/f->distance,q=kf*(sj->P*sj->V/sj->m-s[i].P*s[i].V/s[i].m)/g1;
+     if(jc>=0){r[i].heat+=.5*q;r[jc].heat-=.5*q;lamc[i]+=kf/s[i].m;lamc[jc]+=kf/s[jc].m;}
+     else{r[i].heat+=q;ext+=q;lamc[i]+=2*kf/s[i].m;}
+    }
     const int ja=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);
     if(ja>=0){const int j=ja;r[j].force[0]-=vp_sign(f->mirror,0)*fx;r[j].force[1]-=vp_sign(f->mirror,1)*fy;
      const double z=f->area/f->distance,*b=w->visc[i];
@@ -84,8 +99,8 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
   }
  }
  double bound=0;
- for(int i=0;i<n;i++){bound=fmax(bound,lam[i]);if(vp_cell_dt&&lam[i]>0)vp_cell_dt[i]=fmin(vp_cell_dt[i],1/lam[i]);}
- free(foff);free(pq);free(lam);free(Si);
+ for(int i=0;i<n;i++){const double l=fmax(lam[i],lamc[i]);bound=fmax(bound,l);if(vp_cell_dt&&l>0)vp_cell_dt[i]=fmin(vp_cell_dt[i],1/l);}
+ free(foff);free(pq);free(lam);free(Si);free(lamc);
  vp_visc_external=(double)ext;
  if(bound>0)a->dt=fmin(a->dt,1/bound);
  if(w->noclip)return 1;      /* a patch: the wall force and its report belong to the whole mesh */
