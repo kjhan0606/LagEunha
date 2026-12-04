@@ -3,7 +3,9 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v186; ADOPTED_3D=solver_cd74a
+ADOPTED_1D=p38; ADOPTED_2D=v187; ADOPTED_3D=solver_cd74a
+# 2026-12-05 (user: "v187 로 올려"): 2D v187 = v186 + heat conduction with the solid-body viscosity (GFS_VAR_VISCOSITY_NU runs only;
+# chi = nu, GFS_VAR_PRANDTL overrides). Other tests are not touched by it.
 # 2026-12-04 (user: "v186을 채택"): 2D v186 = v178 + switches that are off by default (pair-only ticks, viscosity with a solid body, continuous
 # ticks with the solid, trace) + patch geometry fix at the solid + the bound of physics the patch has not (GFS_VAR_RE viscosity) limits the
 # macro step + GFS_VAR_VISCOSITY_NU viscosity inside the patch operator. KH 128 Re 1e5 t=4->4.1: same step count, rms dv 3e-5 (runs/khre_cmp).
