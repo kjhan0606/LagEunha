@@ -35,7 +35,14 @@ def save(fig, name):
 def label(ax, text, loc='ul', fs=9):
     x, ha = (.04, 'left') if loc[1] == 'l' else (.96, 'right')
     y, va = (.97, 'top') if loc[0] == 'u' else (.03, 'bottom')
-    ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va, fontsize=fs, bbox=BOX, zorder=20)
+    # 2026-12-05 (user): on an image panel no white box; only the font colour is chosen (white on dark, black on light)
+    if ax.images:
+        im = ax.images[-1]; a = np.ma.filled(np.ma.masked_invalid(np.asarray(im.get_array(), float)), np.nan); ny, nx = a.shape[:2]
+        if im.origin == 'upper': a = a[::-1]
+        sx = slice(0, int(.45*nx)) if loc[1] == 'l' else slice(int(.55*nx), nx); sy = slice(int(.82*ny), ny) if loc[0] == 'u' else slice(0, int(.18*ny))
+        rgb = im.cmap(im.norm(a[sy, sx]))[..., :3]; lum = np.nanmean(rgb@np.array([.299, .587, .114]))
+        ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va, fontsize=fs, color='w' if lum < .55 else 'k', zorder=20)
+    else: ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va, fontsize=fs, bbox=BOX, zorder=20)
 
 
 def ticks_in(ax):
@@ -59,13 +66,14 @@ def row_axes(fig, n, x0, y0, w, h, dx=0.):
 
 # ---------------------------------------------------------------- Gresho (old Fig. 6; Fig. 5 removed)
 def gresho():
-    fig = plt.figure(figsize=(TEXT, 2.75)); ax = row_axes(fig, 2, .55, .42, 3.2, 2.25)
+    # 2026-12-05 (user): two panels one above the other, one column
+    w, h = COL-.6, 1.75; H = 2*h+.5; fig = plt.figure(figsize=(COL, H)); ax = [fig.add_axes([.5/COL, (.42+(1-k)*h)/H, w/COL, h/H]) for k in range(2)]
     rr = np.linspace(0, .5, 300); ex = np.where(rr < .2, 5*rr, np.where(rr < .4, 2-5*rr, 0))
     for q, (pat, name) in zip(ax, (('kg_gresho_t*', 'DV'), ('gresho2d_riemann_long_t*', 'DR'))):
         z = ks.state(at(pat, 1.2)); x, y = z[:, 0]-.5, z[:, 1]-.5; r = np.hypot(x, y); vphi = (-y*z[:, 2]+x*z[:, 3])/np.maximum(r, 1e-12)
         q.plot(r, vphi, '.', ms=1.3, color='tab:blue', alpha=.5, rasterized=True); q.plot(rr, ex, 'k--', lw=.9)
-        q.set(xlim=(0, .5), ylim=(-.05, 1.08), xlabel='$r$'); ticks_in(q); label(q, name+', $t=1.2$', 'ur')
-    ax[0].set_ylabel(r'$v_\phi$'); ax[1].tick_params(labelleft=False); ax[0].set_xticks([0, .1, .2, .3, .4]); ax[1].set_xticks([0, .1, .2, .3, .4, .5])
+        q.set(xlim=(0, .5), ylim=(-.05, 1.08)); q.set_ylabel(r'$v_\phi$'); q.set_xticks([0, .1, .2, .3, .4, .5]); ticks_in(q); label(q, name+', $t=1.2$', 'ur')
+    ax[0].tick_params(labelbottom=False); ax[0].set_yticks([.2, .4, .6, .8, 1]); ax[1].set_xlabel('$r$')
     save(fig, 'fig_var_gresho_profile')
 
 
@@ -223,17 +231,19 @@ def kepler():
 # ---------------------------------------------------------------- 3D (Fig. 21): titles inside
 def three_d():
     sys.path.insert(0, str(C/'Exam/Tests3D/common')); import lag3d_io
-    w = 1.02; fig = plt.figure(figsize=(COL, w+.42)); ax = row_axes(fig, 2, .4, .34, w, w, dx=.62)
-    for q, (f, name, half, vmax, cm, tk) in zip(ax, (('kg_sedov3d/snap_000004.l3d', 'Sedov\n$t=0.008$', .3, 4.5, 'magma', [0, 2, 4]),
-                                                    ('kg_noh3d/snap_000003.l3d', 'Noh\n$t=0.75$', .6, 64, 'viridis', [0, 30, 60]))):
+    # 2026-12-05 (user): the two panels one above the other
+    w = 2.32; H = 2*w+.52; fig = plt.figure(figsize=(COL, H))
+    ax = [fig.add_axes([.56/COL, (.36+(1-k)*(w+.08))/H, w/COL, w/H]) for k in range(2)]
+    for q, (f, name, half, vmax, cm, tk) in zip(ax, (('kg_sedov3d/snap_000004.l3d', 'Sedov, $t=0.008$', .3, 4.5, 'magma', [0, 1, 2, 3, 4]),
+                                                    ('kg_noh3d/snap_000003.l3d', 'Noh, $t=0.75$', .6, 64, 'viridis', [0, 20, 40, 60]))):
         d, m = lag3d_io.read_l3d(str(RUN/f)); rho = lag3d_io.density(d); b = m['box']; c = .5*(b[0]+b[1])
         x = np.c_[d['x'], d['y'], d['z']]; n = 420; g = c-half+(np.arange(n)+.5)*2*half/n; X, Y = np.meshgrid(g, g)
         _, idx = cKDTree(x).query(np.c_[X.ravel(), Y.ravel(), np.full(n*n, c+1e-6)])
         im = q.imshow(rho[idx].reshape(n, n), origin='lower', extent=(-half, half, -half, half), vmin=0, vmax=vmax, cmap=cm, interpolation='nearest')
-        ticks_in(q); q.set_xlabel('$x-x_c$', labelpad=0); label(q, name, fs=8)
-        b0 = q.get_position(); cb = fig.colorbar(im, cax=fig.add_axes([b0.x1+.04/COL, b0.y0, .06/COL, b0.height]), ticks=tk); cb.ax.tick_params(labelsize=7, pad=1, length=2)
-        q.tick_params(labelsize=7); q.locator_params(nbins=3)
-    ax[0].set_ylabel('$y-y_c$', labelpad=0)
+        ticks_in(q); q.set_ylabel('$y-y_c$', labelpad=0); label(q, name, fs=9)
+        b0 = q.get_position(); cb = fig.colorbar(im, cax=fig.add_axes([b0.x1+.05/COL, b0.y0, .09/COL, b0.height]), ticks=tk); cb.ax.tick_params(labelsize=8, pad=1, length=2)
+        cb.ax.set_title(r'$\rho$', fontsize=9, pad=3); q.tick_params(labelsize=8); q.locator_params(nbins=5)
+    ax[0].tick_params(labelbottom=False); ax[1].set_xlabel('$x-x_c$', labelpad=1)
     save(fig, 'fig_var_three_d')
 
 

@@ -42,22 +42,25 @@ for spec in a[2:]:
 if '--attached' in a:      # manuscript layout of 2026-12-03: the two map rows touch, titles inside the panels (text width 7.1 in)
     plt.rcParams.update({'font.size': 9, 'font.family': 'serif', 'mathtext.fontset': 'stix', 'pdf.fonttype': 42, 'axes.labelsize': 9, 'xtick.labelsize': 7.5, 'ytick.labelsize': 7.5})
     m = len(maps); W = 7.1; w = 1.19; x0 = .42; yb = .45; hd = 1.45; gap = .42; H = yb+hd+gap+2*w+.22; lev = np.linspace(R.min(), R.max(), 32)[1:-1]
-    f = plt.figure(figsize=(W, H)); sl = slice(int(.15*n), int(.6*n)); bb = dict(facecolor='white', alpha=.9, edgecolor='none', pad=1.2)
+    f = plt.figure(figsize=(W, H)); sl = slice(int(.15*n), int(.6*n)); 
+    def tc(im):      # 2026-12-05 (user): no white box on a map; font colour from the image under the text
+        z = np.asarray(im.get_array(), float); ny, nx = z.shape; rgb = im.cmap(im.norm(z[:int(.14*ny), int(.5*nx):]))[..., :3]      # lower right corner (user 2026-12-05)
+        return 'w' if np.nanmean(rgb@np.array([.299, .587, .114])) < .55 else 'k'
     for q, (label, M, err, errz) in enumerate(maps):
         ax = f.add_axes([(x0+q*w)/W, (yb+hd+gap+w)/H, w/W, w/H])
         im = ax.imshow(M, origin='lower', extent=(0, 1, 0, 1), cmap='viridis', vmin=R.min(), vmax=R.max(), interpolation='nearest')
         ax.contour(g, g, M, levels=lev, colors='k', linewidths=.2); ax.set_xticks([.25, .5, .75]); ax.set_yticks([.25, .5, .75])
         ax.tick_params(direction='in', top=True, right=True, labelbottom=False, labeltop=True, labelleft=q == 0, length=2.5, pad=2)
-        ax.text(.04, .96, label.replace(' (reference)', '\n(reference)').replace('dynamic ', 'Dynamic\n'), transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb)
+        ax.text(.96, .04, label.replace(' (reference)', ''), transform=ax.transAxes, ha='right', va='bottom', fontsize=8, color=tc(im))
         if q == 0: ax.set_ylabel('$y$', labelpad=1)
         ax = f.add_axes([(x0+q*w)/W, (yb+hd+gap)/H, w/W, w/H])
         if q:
             im2 = ax.imshow((M-R)[sl, sl], origin='lower', extent=(.15, .6, .15, .6), cmap='RdBu_r', vmin=-.3, vmax=.3, interpolation='nearest')
-            ax.text(.04, .96, 'minus reference\n%.2f%%' % errz, transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb)
+            ax.text(.96, .04, 'difference', transform=ax.transAxes, ha='right', va='bottom', fontsize=8, color=tc(im2))
         else:
-            ax.imshow(R[sl, sl], origin='lower', extent=(.15, .6, .15, .6), cmap='viridis', vmin=R.min(), vmax=R.max(), interpolation='nearest')
+            im0 = ax.imshow(R[sl, sl], origin='lower', extent=(.15, .6, .15, .6), cmap='viridis', vmin=R.min(), vmax=R.max(), interpolation='nearest')
             ax.contour(g[sl], g[sl], R[sl, sl], levels=lev, colors='k', linewidths=.2)
-            ax.text(.04, .96, 'reference,\ninteraction zone', transform=ax.transAxes, ha='left', va='top', fontsize=8, bbox=bb); ax.set_ylabel('$y$', labelpad=1)
+            ax.text(.96, .04, 'reference', transform=ax.transAxes, ha='right', va='bottom', fontsize=8, color=tc(im0)); ax.set_ylabel('$y$', labelpad=1)
         ax.set_xticks([.2, .3, .4, .5]); ax.set_yticks([.2, .3, .4, .5]); ax.set_xlabel('$x$', labelpad=1)
         ax.tick_params(direction='in', top=True, right=True, labelleft=q == 0, length=2.5, pad=2)
     cb = f.colorbar(im, cax=f.add_axes([(x0+m*w+.06)/W, (yb+hd+gap+w+.05)/H, .08/W, (w-.1)/H])); cb.set_label(r'$\rho$', labelpad=1)
