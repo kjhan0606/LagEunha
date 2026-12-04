@@ -1956,3 +1956,11 @@ v8sym local stopped (strict check had no roundoff tolerance); local run runs/sed
 2026-12-04 22:46:25 DV256 rerun interim (user request): lec_d1_n256r at t=7.0 (job 485509), lec_d0_n256r at t=4.0 (job 485511); figs/lecoanet/series_dv256r_mid.png: d1 S +0.08/+32.3/+9.2 % L2 .021/.345/.323 (t=2,4,6); d0 S +0.08/+1.54 % L2 .022/.153 (t=2,4).
 [2026-12-04 22:52] subcyl_run n=800: t=2.2 done, wall 2306 s, cores 57-72
 2026-12-04 22:56:48 stag_test/H (v186): t=1.4875->2.2 rc 0, 1442 macro steps, wall 2304 s on 16 cores, 1 BLOCK_KDK_FAIL (retried), energy_error ~1e-13, front rho 0.89-1.14 at t=2.2 (before fix 0.49-7.0 at t=2.0); H 3.6e-4..6.5e-4, ticks 4-16, patch 200-1300 cells. figs/subcyl/stag_zoom_v186.png. Production restarted: runs/subcyl800_m03_re20_v186 (v186, env re20c, from t=1.4875 snapshot, to t=40, segments 2, cores 41-56, DUMP 0.5).
+2026-12-04 22:58:16 git_lageunha c425a75 pushed (v185/v186 sources, trace switch, stag_zoom.py, env jsons, JOBS).
+[2026-12-04 23:06] lec_chain d1_n256r: lec_d1_n256r_t7 done
+[2026-12-04 23:09] lec_chain d0_n256: lec_d0_n256_t10 done
+[2026-12-04 23:16] subcyl_run n=800: t=2 done, wall 1172 s, cores 41-56
+[2026-12-04 23:24] lec_chain d0_n512: lec_d0_n512_t2 done
+2026-12-04 23:37:10 khre_cmp: KH 128 Re 1e5 from khre128_v169_t4.0 to t=4.1 with v178 (cores 57-64) and v186 (65-72), to see whether the macro-step cap of v185/v186 changes the viscous KH.
+2026-12-04 23:42:11 khre_cmp result (KH 128 Re 1e5, t=4.0->4.1): v178 and v186 both 905 steps, 0 fails, 19 patch steps, mean H 1.12935e-4 / 1.12889e-4; cell-by-cell rms diff x 2.5e-7, v 3e-5 (max 4e-3), U 2.4e-8 of 9.2e-4. Not bit-identical, statistically the same; which of the v179-v186 changes makes the difference was not separated.
+2026-12-04 23:52:52 USER: 'v186을 채택'. ADOPTED_2D=v186 in runs/ADOPTED_FLAGS.sh (backup .v178). No full regression run with v186.
