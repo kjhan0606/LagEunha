@@ -5,7 +5,8 @@ explain equations 17, 21, 22). All four panels show the same numerically constru
   (a) Eq. (16)->(17): generator i is displaced at fixed power weights; the faces of cell i move and the volumes change.
   (b) Eq. (17): the quantities of one face f and the two force terms on the pair.
   (c) Eq. (21): the velocity-gradient fit over the neighbours and the normal gas speed at the face centroid.
-  (d) Eq. (22): the chords of the two cells along the face normal and the factor d_f / lbar_f of the metric M_f.
+  (d) Eq. (22): the mean widths of the two cells along the face normal (mean length of the segments that lines
+      parallel to the normal cut from the cell) and the factor d_f / lbar_f of the metric M_f.
 
   ms_fig_eq17_21_22.py [out_dir]   -> fig_eq17_21_22.pdf / .png   (default out_dir: ../figs/ms)
 Designed for the two-column (figure*) width of AASTeX, 7.1 in."""
@@ -211,20 +212,26 @@ def panel_c(ax, M, i, j, v):
 
 
 def panel_d(ax, M, i, j):
-    base(ax, M, i, j, r'(d)  Eq. (22):  chords $\ell$ and $M_f=A_f\,d_f/\bar\ell_f$')
+    base(ax, M, i, j, r'(d)  Eq. (22):  mean widths $\ell$ and $M_f=A_f\,d_f/\bar\ell_f$')
     xi, xj = M.X[i], M.X[j]; _, p, q, A, cf, d, n = face_of(M, i, j); t = np.array([-n[1], n[0]])
     ax.plot(*np.c_[p, q], color='k', lw=2.0, solid_capstyle='round', zorder=5)
     out = {}
     for k, col, side in ((i, CI, -1), (j, CJ, 1)):
-        l = M.chord(k, n); h = M.V[k]/l; c = M.c[k]; out[k] = l                      # rectangle l x h has the cell volume
-        R = [c+a*.5*l*n+b*.5*h*t for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
-        ax.add_patch(Polygon(R, closed=True, fc='none', ec=col, lw=.8, ls=(0, (3, 2)), zorder=4))
-        o = c+.30*h*t; arrow(ax, o-.5*l*n, o+.5*l*n, col, 1.1, 6, style='<|-|>')
-        T(ax, o, rf'$\ell_{"i" if k == i else "j"}({BV}{{n}}_{{if}})$', 0, -8 if k == i else 8, color=col, fontsize=7.5)
+        l = M.chord(k, n); h = M.V[k]/l; c = M.c[k]; out[k] = l                      # h = extent of the cell across n
+        P = M.verts(k); s = P@t; s0, s1 = s.min(), s.max(); ns = 9
+        for a in (np.arange(ns)+.5)/ns:                                                  # lines parallel to n, equally spaced
+            sv = s0+a*(s1-s0); u = []
+            for m in range(len(P)):
+                A0, B0 = P[m], P[(m+1) % len(P)]; da, db = A0@t-sv, B0@t-sv
+                if da*db < 0: u.append((A0+(B0-A0)*da/(da-db))@n)
+            if len(u) == 2: ax.plot(*np.c_[sv*t+min(u)*n, sv*t+max(u)*n], color=col, lw=.7, alpha=.55, zorder=3)
+        o = c+(.20 if k == i else -.16)*h*t; arrow(ax, o-.5*l*n, o+.5*l*n, col, 1.5, 7, style='<|-|>')
+        T(ax, o, rf'$\ell_{"i" if k == i else "j"}({BV}{{n}}_{{if}})$', 0, -9 if k == i else 9, color=col, fontsize=7.5,
+          bbox=dict(fc='w', ec='none', pad=.5, alpha=.85))
     ax.plot(*np.c_[xi, xj], color='.3', lw=.6, zorder=3); gens(ax, M, i, j, labels=False)
     T(ax, xi+.25*(xj-xi), '$d_f$', 2, -7); T(ax, p+.30*(q-p), '$A_f$', -9, 0)
     e = p+.10*(q-p); arrow(ax, e, e+.40*n, 'k', 1.0, 6); T(ax, e+.40*n, rf'${BV}{{n}}_{{if}}$', 9, -4)
-    T(ax, M.c[i], '$V_i$', -12, -26, color=CI); T(ax, M.c[j], '$V_j$', 22, -6, color=CJ)
+    T(ax, M.c[i], '$V_i$', -12, -26, color=CI); T(ax, M.c[j], '$V_j$', 34, 26, color=CJ)
     lbar = .5*(out[i]+out[j])
     for k, pk, qk, Ak, ck, dk, nk in M.faces(i):                                     # d_f / lbar_f of every face of cell i
         r = dk/(.5*(M.chord(i, nk)+M.chord(k, nk)))
@@ -234,7 +241,7 @@ def panel_d(ax, M, i, j):
         T(ax, ck, f'{r:.2f}', 11*nk[0], 9*nk[1], fontsize=7, color='#00664b',
           bbox=dict(fc='w', ec='none', pad=.6, alpha=.9))
     T(ax, cf, f'{d/lbar:.2f}', 14, 0, fontsize=7, color='#00664b', bbox=dict(fc='w', ec='none', pad=.6, alpha=.9))
-    ax.text(.985, .03, r'numbers: $d_f/\bar\ell_f$ of the faces of cell $i$;   $\bar\ell_f=\frac{1}{2}[\ell_i+\ell_j]$',
+    ax.text(.985, .03, 'thin lines: cuts parallel to the normal; $\\ell$ = their mean length\n'+r'numbers: $d_f/\bar\ell_f$,   $\bar\ell_f=\frac{1}{2}[\ell_i+\ell_j]$',
             transform=ax.transAxes, ha='right', va='bottom', fontsize=7, bbox=dict(fc='w', ec='.7', lw=.4, pad=2), zorder=12)
     return d/lbar
 
