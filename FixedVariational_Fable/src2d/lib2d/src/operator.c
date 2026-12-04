@@ -354,7 +354,7 @@ GfsVarPressureWorkspace*gfs_var_pressure_create(const GfsVarPressureConfig*c){
   for(int i=0;i<c->n;i++)w->dye[i]=NAN;
  }
  {const char*nu_text=getenv("GFS_VAR_VISCOSITY_NU");      /* kinematic viscosity for a mesh with a solid body (vp_viscosity_open.inc) */
-  if(nu_text&&*nu_text&&!w->visc&&!gfs_var_pressure_create_inviscid){const double nu=strtod(nu_text,NULL);
+  if(nu_text&&*nu_text&&!w->visc){      /* also in the patch operator of the local ticks (vp_viscosity_open.inc) */const double nu=strtod(nu_text,NULL);
    if(nu>0&&isfinite(nu)){w->re_diff=nu;w->re_budget=.000125;w->visc=calloc(c->n,sizeof(*w->visc));if(!w->visc){gfs_var_pressure_destroy(w);return NULL;}}}}
  w->mesh.cell=calloc(c->n,sizeof(*w->mesh.cell));w->mem=calloc((size_t)c->n*26,sizeof(double));
  w->near=malloc(c->n*sizeof(int));w->mirror=malloc(c->n*sizeof(int));w->active=malloc(c->n);
@@ -408,6 +408,14 @@ static int vp_sign(int bits,int axis){return bits&((1<<axis)|(1<<(axis+3)))?-1:1
  */
 /* incidence lists of the face slots (defined in face_response.inc) */
 static long *vp_fo,*vp_io,*vp_inc;static int *vp_own;static int vp_inc_ok,vp_has_ext,vp_has_wall,vp_inc_n;static const GfsFvGeometry*vp_inc_geom;
+/* SLOW PHYSICS BOUND (2026-12-04). With GFS_VAR_RE (periodic box: viscosity, conduction, dye) the patch operator of
+ * the local ticks is inviscid: physical viscosity reaches the
+ * ticked cells only through the slow part (whole - patch), which is held over the macro step. The explicit diffusion
+ * bound therefore limits the MACRO step, not only the finest tick (found on the viscous cylinder: strip cells ahead of
+ * the stagnation point had a diffusion bound below the macro step and the viscous force grew exponentially). The
+ * bound of the last whole-mesh evaluation is kept here for the runner. */
+static double vp_slow_dt=HUGE_VAL;
+double gfs_var_slow_bound(void){return vp_slow_dt;}
 static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a){
  int n=w->c.n,bad=0;double nu=w->re_diff;
@@ -489,7 +497,7 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
  }
  free(foff);free(pq);free(own);
  double bound=0;for(int i=0;i<n;i++)bound=fmax(bound,w->visc[i][10]);
- if(bound>0){double dt=1/bound;a->dt=fmin(a->dt,dt);}
+ if(bound>0){double dt=1/bound;a->dt=fmin(a->dt,dt);vp_slow_dt=dt;}
  return 1;
 }
 

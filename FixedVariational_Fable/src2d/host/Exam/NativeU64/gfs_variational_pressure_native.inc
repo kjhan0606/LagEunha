@@ -225,6 +225,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   double hb=a0->dt;for(int i=0;i<n;i++)if(!(skip&&skip[i]))hb=fmin(hb,bound[i]);
   hb*=shrink;
   H=ldexp(hb,Lreq);if(cap>0)H=fmin(H,cap);if(gfs_rk4_step_ceiling>0)H=fmin(H,gfs_rk4_step_ceiling);
+  /* physics that only the whole-mesh operator has (viscosity) is held over the macro step: its bound limits H */
+  {extern double gfs_var_slow_bound(void);const double sb=gfs_var_slow_bound()*shrink;if(sb>0&&H>sb)H=sb;}
   while(Lmax<Lreq&&ldexp(H,-Lmax)>hb)Lmax++;
   if(ldexp(H,-Lmax)>hb)H=ldexp(hb,Lmax);
   N=1<<Lmax;

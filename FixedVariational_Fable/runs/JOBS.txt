@@ -1934,3 +1934,25 @@ v8sym local stopped (strict check had no roundoff tolerance); local run runs/sed
 [2026-12-04 18:45] subcyl_run n=800: t=4 done, wall 7500 s, cores 41-56
 [2026-12-04 18:48] subcyl_run n=800: t=2.2 done, wall 2105 s, cores 57-72
 [2026-12-04 18:50] stag_test result: A (viscosity, SLIP wall) rho 0.41..8.1 at t=2.0-2.2; B (no-slip, CONTINUE_CYL=0) rho 0.45..5.8 from t=1.71 -> neither the wall rule nor the lazy ticks is the cause; it comes with viscosity. Event in B between t=1.6875 and 1.7125 at (1.88, 2.07), 0.12 ahead of the front stagnation point: cells 64043-64046 in a row 0.005 apart (d/h 0.2, flattened by the stagnation strain, normal volume 5.7e-4), then in one output interval accel up to 220, |v| 1.25, weights jump (col9 1e-4 -> -1.9e-3 / +2.5e-4), volumes 5.7e-4 -> 1.47e-3 / 1.0e-4 / 2.3e-4, U 0.0132 -> 0.0308 / 0.0025 / 0.0039, entropy P/rho^gamma 8.1 -> 27.7 / 0.78 / 1.68, pressures equal afterwards; state then frozen. Thermal energy moves with the volume exchanged through the weights. Not fixed; reported to the user. Main Re 20 run left running (t=4 done 18:45).
+[2026-12-04 18:55] subcyl_run n=800: t=2.2 done, wall 2534 s, cores 73-88
+[2026-12-04 19:05] lec_chain d1_n512: lec_d1_n512_t2 done
+[2026-12-04 19:23] subcyl_run n=800: FAILED in segment to t=6 ({"rc": 99, "t0": 4.0, "end": 4.757819028665318, "output": "/gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1/runs/subcyl800_m03_re20/to_t6/cylmat.001692.dat"} )
+[2026-12-04 19:25] lec_chain d0_n256r: lec_d0_n256r_t3.5 done
+[2026-12-04 19:32] lec_chain d1_n256r: lec_d1_n256r_t6 done
+[2026-12-04 19:56] USER: stop the Re 20 run (and: show the evidence before asking). The run had already aborted by itself at 19:23, t=4.7708 (block step attempt 9, MPI_Abort 99, to_t6); no process left, nothing killed. Figure figs/subcyl/stag_zoom.png (analysis/stag_zoom.py) sent.
+[2026-12-04 20:00] USER: put the equation figure in place of Figure 2, pull from Overleaf, edit, push. Overleaf pulled (46cf9d3; local build product main.bbl set aside as main.bbl.local_20261204), fig_dv_scheme figure environment replaced by fig_dv_geometry.pdf (= figs/ms/fig_eq17_21_22.pdf, panel (d) title updated: Eq. 22 is now the chord definition), new caption, label eq:chord added, sentence before the figure changed; compiled without errors in the scratchpad; pushed to Overleaf. fig_dv_scheme.pdf left in the project, no longer used.
+[2026-12-04 20:02] USER: fix the sentence and push. main.tex after eq. (17): 'acts along the face' -> 'acts along c_f - m_f ... For equal power weights this displacement lies in the face, and the term is tangential' (+ reference to Figure 2b); compiled, pushed to Overleaf.
+[2026-12-04 20:08] subcyl_run n=800: t=1.7125 done, wall 147 s, cores 57-72
+[2026-12-04 20:08] USER: solve the cylinder problem. build2d/v184diag = v183 + DIAGNOSTIC GFS_VAR_TRACE_BOX (per-cell budget of cells in a box, face_response.inc, backup .v183). runs/stag_test/T: restart of B at t=1.6875 -> 1.7125 with the trace on the collapsing cells
+[2026-12-04 20:42] subcyl_run n=800: t=2.2 done, wall 1976 s, cores 57-72
+[2026-12-04 20:48] subcyl_run n=800: t=1.5875 done, wall 76 s, cores 57-72
+[2026-12-04 20:51] lec_chain d0_n256: lec_d0_n256_t9.5 done
+[2026-12-04 21:00] dr256_chain: segment to t=4.15 done, 12857 s
+[2026-12-04 21:12] lec_chain d1_n256r: lec_d1_n256r_t6.5 done
+[2026-12-04 21:59] lec_chain d0_n256r: lec_d0_n256r_t4 done
+2026-12-04 22:12:25 stag_test/G (v185, H<=viscous bound): stable to t=1.78 (front rho 0.94-1.23, P 8.7-9.6, 0 BLOCK_KDK_FAIL) but dt fell 1.8e-4 -> 1.6e-5 on the whole mesh (thin cells, bound ~ d^2/nu). Too slow for t=40; killed pid 3963625 (cwd verified). Next: viscosity inside the patch operator.
+[2026-12-04 22:12] subcyl_run n=800: FAILED in segment to t=2.2 ({"rc": -15, "t0": 1.4875, "end": 1.7625000000000002, "output": "/gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1/runs/stag_test/G/to_t2.2/cylmat.004796.dat"} )
+2026-12-04 22:15:51 build2d/v186: NU viscosity evaluated in the patch operator (operator.c create, vp_viscosity_open.inc: per-cell bound into vp_cell_dt, alias slots, no wall report from patches; slow bound no longer set by the open routine). Test stag_test/H from t=1.4875 to 2.2, cores 57-72.
+2026-12-04 22:46:25 DV256 rerun interim (user request): lec_d1_n256r at t=7.0 (job 485509), lec_d0_n256r at t=4.0 (job 485511); figs/lecoanet/series_dv256r_mid.png: d1 S +0.08/+32.3/+9.2 % L2 .021/.345/.323 (t=2,4,6); d0 S +0.08/+1.54 % L2 .022/.153 (t=2,4).
+[2026-12-04 22:52] subcyl_run n=800: t=2.2 done, wall 2306 s, cores 57-72
+2026-12-04 22:56:48 stag_test/H (v186): t=1.4875->2.2 rc 0, 1442 macro steps, wall 2304 s on 16 cores, 1 BLOCK_KDK_FAIL (retried), energy_error ~1e-13, front rho 0.89-1.14 at t=2.2 (before fix 0.49-7.0 at t=2.0); H 3.6e-4..6.5e-4, ticks 4-16, patch 200-1300 cells. figs/subcyl/stag_zoom_v186.png. Production restarted: runs/subcyl800_m03_re20_v186 (v186, env re20c, from t=1.4875 snapshot, to t=40, segments 2, cores 41-56, DUMP 0.5).

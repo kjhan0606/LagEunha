@@ -979,6 +979,17 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
    for(int d=0;d<2;d++)phi_rate+=w->px[i][d]*s[i].v[d];
    power+=phi_rate;scale+=fabs(phi_rate);
   }
+  /* GFS_VAR_TRACE_BOX="x0,x1,y0,y1": DIAGNOSTIC, budget of the cells in the box at every evaluation (2026-12-04, front
+   * stagnation point of the viscous cylinder) */
+  {static int tb=-1;static double bx[4];static long ev=0;
+   if(tb<0){const char*e=getenv("GFS_VAR_TRACE_BOX");tb=e&&sscanf(e,"%lf,%lf,%lf,%lf",bx,bx+1,bx+2,bx+3)==4;}
+   if(tb){if(i==0)ev++;
+    if(s[i].x[0]>bx[0]&&s[i].x[0]<bx[1]&&s[i].x[1]>bx[2]&&s[i].x[1]<bx[3]){
+     fprintf(stderr,"[TRACE] ev %ld n %d i %d x %.6f %.6f v %.5f %.5f m %.4e V %.5e P %.5f U %.5e W %.5e K %.5f | F %.4e %.4e Wdot %.4e heat %.4e visc %.4e cov %.4e bv %.4e vd %.4e udot %.4e\n",
+      ev,n,i,s[i].x[0],s[i].x[1],s[i].v[0],s[i].v[1],s[i].m,s[i].V,s[i].P,s[i].U,s[i].W,s[i].K,r[i].force[0],r[i].force[1],r[i].Wdot,heat,w->re_diff>0&&w->visc?w->visc[i][6]:0.,c[i].cov_work,w->bv[i],w->vd[i],udot);
+     for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;
+      fprintf(stderr,"[TRACE]   face j %d A %.4e d %.4e n %.3f %.3f c %.4e %.4e dWdot %.4e\n",f->j,f->area,f->distance,f->normal[0],f->normal[1],f->centroid[0],f->centroid[1],f->j>=0&&f->j<n?r[i].Wdot-r[f->j].Wdot:0.);}
+    }}}
  power+=udot;scale+=fabs(udot);energy+=s[i].U;
   for(int d=0;d<2;d++){
    double mechanical=r[i].force[d]*s[i].v[d];power+=mechanical;scale+=fabs(mechanical);

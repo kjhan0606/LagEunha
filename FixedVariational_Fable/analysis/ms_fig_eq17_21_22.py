@@ -211,7 +211,7 @@ def panel_c(ax, M, i, j, v):
 
 
 def panel_d(ax, M, i, j):
-    base(ax, M, i, j, r'(d)  Eq. (22):  $M_f=A_f\,d_f/\bar\ell_f$')
+    base(ax, M, i, j, r'(d)  Eq. (22):  chords $\ell$ and $M_f=A_f\,d_f/\bar\ell_f$')
     xi, xj = M.X[i], M.X[j]; _, p, q, A, cf, d, n = face_of(M, i, j); t = np.array([-n[1], n[0]])
     ax.plot(*np.c_[p, q], color='k', lw=2.0, solid_capstyle='round', zorder=5)
     out = {}
