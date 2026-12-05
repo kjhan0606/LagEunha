@@ -159,6 +159,7 @@ extern int gfs_var_level_limit(const GfsVarPressureWorkspace*,int*);
 extern int gfs_var_cell_signal(const GfsVarPressureWorkspace*,double*);
 #include "gfs_variational_pressure_region_native.inc"
 #include "gfs_variational_pressure_mpiblock.inc"
+#include "gfs_variational_pressure_dist.inc"
 /* Continuous ticks (GFS_VAR_BLOCK_CONTINUE, default on): the evaluation that closes the last tick of a macro step
  * (state predicted to the tick) also opens the first tick of the next one, exactly as it does between two ticks
  * inside a macro step; the corrected state is evaluated only when the step ends at a stop or output time. The
@@ -646,6 +647,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
  if(!(c.cfl>0&&c.cfl<=.5)||(!rt&&(c.gravity[0]!=0||c.gravity[1]!=0)))MPI_Abort(MPI_COMM(s),99);
  const int root=gfs_material_mpi_rank()<=0;
  gfs_vp_mb_c=&c;gfs_vp_mb_n=n;gfs_vp_mb_scalar=scalar;
+ if(getenv("GFS_VAR_DIST_TEST"))gfs_vp_dist_test(&c,n,p,scalar,dye_initial);      /* DIAGNOSTIC, all ranks, first call */
  if(gfs_vp_mb_on()&&(cylinder||rt||sedov||gresho||c.gravity[0]!=0||c.gravity[1]!=0)){fprintf(stderr,"[MPI_BLOCKS] only the periodic box is supported\n");MPI_Abort(MPI_COMM(s),99);}
  GfsVarPressureState*b=calloc(n,sizeof(*b)),*a=calloc(n,sizeof(*a)),*out=calloc(n,sizeof(*out));
  GfsVarPressureRate*r0=calloc(n,sizeof(*r0)),*r1=calloc(n,sizeof(*r1)),*rend=calloc(n,sizeof(*rend));

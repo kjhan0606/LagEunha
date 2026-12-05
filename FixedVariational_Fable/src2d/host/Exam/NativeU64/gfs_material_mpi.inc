@@ -22,6 +22,8 @@ static int material_mpi_particle_order(const void*a,const void*b){
 int gfs_material_mpi_rank(void){return material_mpi_id;}
 int gfs_material_mpi_ranks(void){int r=0;if(material_mpi_id>=0)MPI_Comm_size(material_mpi_comm,&r);return r;}
 int gfs_material_mpi_fcomm(void){return (int)MPI_Comm_c2f(material_mpi_comm);}
+static SimParameters*material_mpi_original=NULL;
+void*gfs_material_mpi_original(void){return material_mpi_original;}
 int gfs_material_mpi_rows(int n,const long long*ids,unsigned char*owned){
  if(material_mpi_id<0)return 0;
  for(int i=0;i<n;i++){
@@ -103,7 +105,7 @@ void *gfs_material_mpi_view_begin(void*opaque,void**ticket){
  VORORK4_TBPP(view)=NULL;VORO_NPAD(view)=0;VORO_BASICCELL(view)=NULL;
  Xmin_HydroExam(view)=SIMBOX(s).x.min;Xmax_HydroExam(view)=SIMBOX(s).x.max;
  Ymin_HydroExam(view)=SIMBOX(s).y.min;Ymax_HydroExam(view)=SIMBOX(s).y.max;
- material_mpi_comm=MPI_COMM(s);material_mpi_id=rank;material_mpi_count=n;
+ material_mpi_comm=MPI_COMM(s);material_mpi_id=rank;material_mpi_count=n;material_mpi_original=s;
  fprintf(stderr,"[MATERIAL_KSECTION] rank=%d ranks=%d owned=%td total=%d global_graph_replica=1 constraint_root=0\n",rank,ranks,local,n);
  free(counts);free(offset);*ticket=v;return view;
 }
@@ -144,7 +146,7 @@ void gfs_material_mpi_view_end(void*ticket,int allow_boundary_events){
  GAS_dtold(s)=GAS_dtold(view);BASICCELL_CELLWIDTH(s)=BASICCELL_CELLWIDTH(view);
  if(VORORK4_TBPP(view))my_free(VORORK4_TBPP(view));my_free(all);
  gpu_get_context()->tess_faces_on_device=0;
- material_mpi_id=-1;material_mpi_comm=MPI_COMM_NULL;material_mpi_count=0;
+ material_mpi_id=-1;material_mpi_comm=MPI_COMM_NULL;material_mpi_count=0;material_mpi_original=NULL;
  free(material_mpi_owners);material_mpi_owners=NULL;free(v);
  migrateTreeVorork4Particles(s);
 }

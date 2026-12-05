@@ -8,7 +8,8 @@ extern "C" {
  * from the existing k-section DD, never from ID modulo rank. */
 int gfs_material_mpi_rank(void);
 int gfs_material_mpi_ranks(void);          /* number of ranks of the distributed run (0 on one rank) */
-int gfs_material_mpi_fcomm(void);          /* its communicator as a Fortran handle (MPI_Comm_c2f) */
+int gfs_material_mpi_fcomm(void);
+void *gfs_material_mpi_original(void);     /* the simulation with the distributed particles while a replicated view is open */          /* its communicator as a Fortran handle (MPI_Comm_c2f) */
 void *gfs_material_mpi_view_begin(void *simulation,void **ticket);
 void gfs_material_mpi_view_end(void *ticket,int allow_boundary_events);
 int gfs_material_mpi_rows(int n,const long long *ids,unsigned char *owned);

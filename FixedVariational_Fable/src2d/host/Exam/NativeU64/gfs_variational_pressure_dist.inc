@@ -1,0 +1,200 @@
+/* DISTRIBUTED BLOCK EVALUATION (2026-12-05). The user: no rank may hold all particles; the k-section halo exchange
+ * ppadding() of the original code supplies the neighbours; a local-step patch that straddles a rank boundary is
+ * computed by one rank, which sends the result. This file holds the pieces of that design.
+ *
+ * gfs_vp_dist_block_build: the block of one rank from ITS OWN particles (k-section owner) and the ppadding() halo
+ * (copies of the other particles at the positions of their periodic images, within w of the own box). Own particles =
+ * material slots of depth 0. A halo copy of an own particle is an alias slot of it. Of the copies of one other particle,
+ * the copy nearest to the own box is a material slot (depth 1) when it lies within dm of the box (maximum norm) and its
+ * other copies are alias slots of it; a particle with no copy within dm gives prescribed samples. */
+extern void*gfs_material_mpi_original(void);
+typedef struct{long long id;int k;}GfsVpDistKey;
+static int gfs_vp_dist_key_order(const void*a,const void*b){
+ const GfsVpDistKey*x=a,*y=b;if(x->id!=y->id)return (x->id>y->id)-(x->id<y->id);return (x->k>y->k)-(x->k<y->k);
+}
+static int gfs_vp_dist_id_only(const void*a,const void*b){const GfsVpDistKey*x=a,*y=b;return (x->id>y->id)-(x->id<y->id);}
+static int gfs_vp_dist_ll_order(const void*a,const void*b){const long long x=*(const long long*)a,y=*(const long long*)b;return (x>y)-(x<y);}
+extern int gfs_var_set_extensive(GfsVarPressureWorkspace*,int);
+static GfsVarPressureState gfs_vp_dist_state(const treevorostressrk4particletype*q,double gamma){
+ GfsVarPressureState t={{q->x,q->y},{q->vx,q->vy},q->mass,0,q->weight.W,q->weight_thermal.V,q->weight_thermal.U,0};
+ t.K=(gamma-1)*t.U*pow(t.V,gamma-1)/pow(t.m,gamma);
+ return t;
+}
+static double gfs_vp_dist_boxdist(const double lo[2],const double hi[2],const double x[2]){
+ const double dx=fmax(fmax(lo[0]-x[0],x[0]-hi[0]),0),dy=fmax(fmax(lo[1]-x[1],x[1]-hi[1]),0);return fmax(dx,dy);
+}
+/* The box of every level of the recursive multi-section from its pivots. pmigrate() gives subgroup k of a level the
+ * particles with pivot[k-1] <= coordinate < pivot[k] along the cut direction; ppadding() selects and deletes by the boxes
+ * lgroup.xyz. The static slabs of buildSimpleRMS set both alike, but after mpirks() (count-balanced pivots, called by the
+ * replicated view) the boxes keep their old values: RkS ExtractLocalDomainVolume, which would set them, reads the pivot
+ * coordinates as float and is not called. Found 2026-12-05: own cells within 4 spacings of a moved cut had neighbours
+ * missing from the halo. Fills dd[0..nd) (a copy of the run's DoDeInfo) for this rank. */
+static void gfs_vp_dist_boxes(DoDeInfo*dd,int nd,SimBoxRange box){
+ double lo[2]={box.x.min,box.y.min},hi[2]={box.x.max,box.y.max};
+ for(int i=0;i<nd;i++){
+  const int dir=dd[i].xyzchip=='x'?0:1,sg=dd[i].subgroupid,ns=dd[i].nsubgroup;
+  const size_t off=dir==0?dd[i].memoffset.xyz.x:dd[i].memoffset.xyz.y;
+  if(ns>1&&dd[i].pivot){
+   if(sg>0)lo[dir]=*(const PosType*)(dd[i].pivot+(size_t)(sg-1)*dd[i].n_size+off);
+   if(sg<ns-1)hi[dir]=*(const PosType*)(dd[i].pivot+(size_t)sg*dd[i].n_size+off);
+  }
+  dd[i].lgroup.xyz.xmin=lo[0];dd[i].lgroup.xyz.ymin=lo[1];dd[i].lgroup.xyz.xmax=hi[0];dd[i].lgroup.xyz.ymax=hi[1];
+ }
+}
+/* loc: states of the nq own particles followed by the npad halo copies; lid: their particle ids */
+static int gfs_vp_dist_block_build(GfsVpRegion*R,const GfsVarPressureConfig*c,int nq,int npad,const GfsVarPressureState*loc,
+ const long long*lid,const double lo[2],const double hi[2],double dm,double h,int count[3]){
+ memset(R,0,sizeof(*R));R->h=h;count[0]=count[1]=count[2]=0;
+ const int nl=nq+npad;
+ GfsVpDistKey*own=malloc((size_t)(nq>0?nq:1)*sizeof(*own)),*hk=malloc((size_t)(npad>0?npad:1)*sizeof(*hk));
+ int*role=malloc((size_t)nl*sizeof(int)),*slot=malloc((size_t)nl*sizeof(int));
+ if(!own||!hk||!role||!slot){free(own);free(hk);free(role);free(slot);gfs_vp_region_why=31;return 0;}
+ for(int i=0;i<nq;i++)own[i]=(GfsVpDistKey){lid[i],i};
+ for(int k=0;k<npad;k++)hk[k]=(GfsVpDistKey){lid[nq+k],nq+k};
+ qsort(own,nq,sizeof(*own),gfs_vp_dist_key_order);qsort(hk,npad,sizeof(*hk),gfs_vp_dist_key_order);
+ for(int i=1;i<nq;i++)if(own[i].id==own[i-1].id){free(own);free(hk);free(role);free(slot);gfs_vp_region_why=32;return 0;}
+ for(int k=0;k<nl;k++){role[k]=-1;slot[k]=-1;}      /* role: -1 sample, -2 material, >= 0 alias of that local index */
+ for(int a=0;a<npad;){
+  int b=a;while(b<npad&&hk[b].id==hk[a].id)b++;
+  const GfsVpDistKey*o=bsearch(hk+a,own,nq,sizeof(*own),gfs_vp_dist_id_only);
+  if(o)for(int e=a;e<b;e++)role[hk[e].k]=o->k;
+  else{int best=-1;double bd=HUGE_VAL;
+   for(int e=a;e<b;e++){const double d=gfs_vp_dist_boxdist(lo,hi,loc[hk[e].k].x);if(d<bd){bd=d;best=hk[e].k;}}
+   if(bd<=dm){role[best]=-2;for(int e=a;e<b;e++)if(hk[e].k!=best)role[hk[e].k]=best;}}
+  a=b;
+ }
+ free(own);free(hk);
+ int ok=1;
+ for(int i=0;i<nq&&ok;i++)ok=(slot[i]=gfs_vp_region_push(R,i,0,-1,0,0))>=0;
+ for(int k=nq;k<nl&&ok;k++)if(role[k]==-2){ok=(slot[k]=gfs_vp_region_push(R,k,1,-1,0,0))>=0;count[0]++;}
+ R->nr=R->nt;
+ for(int k=nq;k<nl&&ok;k++)if(role[k]!=-2){
+  if(role[k]>=0){ok=gfs_vp_region_push(R,k,2,slot[role[k]],0,0)>=0;count[1]++;}
+  else{ok=gfs_vp_region_push(R,k,2,-1,0,0)>=0;count[2]++;}
+ }
+ free(role);free(slot);
+ if(!ok){gfs_vp_region_why=33;return 0;}
+ return gfs_vp_region_finish(R,c,h);
+}
+/* GFS_VAR_DIST_TEST=<w>[,<ds>] (DIAGNOSTIC, first call of the runner, >1 rank): halo width w and sample band ds in mean
+ * spacings (default ds 4). Every rank builds and evaluates its block from distributed data only (its own particles and
+ * the ppadding() halo); rank 0 evaluates the whole mesh of the same state with a fresh workspace and compares the own
+ * cells of every rank by particle id: state written back, rates, per-cell step bounds, dye rate. The replicated view
+ * (p, dye) serves the reference and the dye lookup of the test only. */
+typedef struct{long long id;double v[18];}GfsVpDistRec;
+static void gfs_vp_dist_test(const GfsVarPressureConfig*c,int n,const treevorostressrk4particletype*p,int scalar,const double*dye_all){
+ static int done=0;const char*e=getenv("GFS_VAR_DIST_TEST");
+ if(done||!e||gfs_material_mpi_ranks()<2)return;
+ done=1;
+ SimParameters*so=gfs_material_mpi_original();const MPI_Comm comm=MPI_Comm_f2c(gfs_material_mpi_fcomm());
+ int rank=0,ranks=1;MPI_Comm_rank(comm,&rank);MPI_Comm_size(comm,&ranks);
+ if(!so){if(rank==0)fprintf(stderr,"[DIST_TEST] no distributed simulation\n");return;}
+ double wsp=atof(e),dsp=4;{const char*cm=strchr(e,',');if(cm)dsp=atof(cm+1);}
+ const double h=sqrt(c->L[0]*c->L[1]/n),W=wsp*h,dm=(wsp-dsp)*h;
+ const treevorostressrk4particletype*q=(const void*)VORORK4_TBP(so);const int nq=(int)VORO_NP(so);
+ /* the ppadding() halo of the distributed particles */
+ const int nd=NDDINFO(so)>0?NDDINFO(so):1;DoDeInfo*dd=malloc((size_t)nd*sizeof(*dd));if(!dd)MPI_Abort(comm,99);
+ memcpy(dd,TVORORK4_DDINFO(so),(size_t)nd*sizeof(*dd));
+ const BoxMinMax box_run=dd[nd-1].lgroup.xyz;
+ static int keep=-1;if(keep<0){const char*k=getenv("GFS_VAR_DIST_RUN_BOXES");keep=k&&!strcmp(k,"1");}      /* =1: the boxes as the run has them */
+ if(!keep)gfs_vp_dist_boxes(dd,NDDINFO(so),SIMBOX(so));
+ MPI_Barrier(comm);const double t0=MPI_Wtime();
+ void*pad=NULL;ptrdiff_t npad_=0;
+ ppadding(VORORK4_TBP(so),VORO_NP(so),&pad,&npad_,dd,NDDINFO(so),SIMBOX(so),(postype)W,&GRIDINFO(so),2);
+ const double t1=MPI_Wtime();
+ const int npad=(int)npad_,nl=nq+npad;
+ const BoxMinMax box=dd[nd-1].lgroup.xyz;
+ {long out=0;double far=0;for(int i=0;i<nq;i++){const double x[2]={q[i].x,q[i].y},d=fmax(fmax(box.xmin-x[0],x[0]-box.xmax),fmax(box.ymin-x[1],x[1]-box.ymax));if(d>0){out++;far=fmax(far,d);}}
+  fprintf(stderr,"[DIST_TEST] rank %d: box of the run %.9f %.9f - %.9f %.9f, from the pivots %.9f %.9f - %.9f %.9f; own particles outside the box used %ld (farthest %.3g spacings)\n",
+   rank,box_run.xmin,box_run.ymin,box_run.xmax,box_run.ymax,box.xmin,box.ymin,box.xmax,box.ymax,out,far/h);}
+ const double lo[2]={box.xmin,box.ymin},hi[2]={box.xmax,box.ymax};
+ GfsVarPressureState*loc=malloc((size_t)nl*sizeof(*loc));long long*lid=malloc((size_t)nl*sizeof(long long));double*dl=malloc((size_t)nl*sizeof(double));
+ long long*pid=malloc((size_t)n*sizeof(long long));
+ if(!loc||!lid||!dl||!pid)MPI_Abort(comm,99);
+ for(int i=0;i<n;i++)pid[i]=(long long)PINDX(p+i);      /* the view is sorted by id */
+ long badpos=0,missing=0;
+ for(int k=0;k<nl;k++){
+  const treevorostressrk4particletype*t=k<nq?q+k:(const treevorostressrk4particletype*)((const char*)pad+(size_t)(k-nq)*TVORORK4_DDINFO(so)[0].n_size);
+  loc[k]=gfs_vp_dist_state(t,c->gamma);loc[k].P=(c->gamma-1)*loc[k].U/loc[k].V;lid[k]=(long long)PINDX(t);
+  const long long*f=bsearch(lid+k,pid,n,sizeof(long long),gfs_vp_dist_ll_order);
+  if(!f){missing++;dl[k]=0;continue;}
+  const int r=(int)(f-pid);dl[k]=scalar?dye_all[r]:0;
+  for(int d=0;d<2;d++){const double s=(loc[k].x[d]-(d?p[r].y:p[r].x))/c->L[d];if(fabs(s-round(s))>1e-12)badpos++;}
+  if(loc[k].m!=p[r].mass||loc[k].W!=p[r].weight.W||loc[k].v[0]!=p[r].vx)badpos++;
+ }
+ /* the block of this rank */
+ GfsVpRegion R;int count[3];
+ gfs_vp_region_re=scalar;gfs_vp_region_dye=dl;
+ const int built=gfs_vp_dist_block_build(&R,c,nq,npad,loc,lid,lo,hi,dm,h,count);gfs_vp_region_re=0;
+ const double t2=MPI_Wtime();
+ int ok=0,depth=-1,failure=0;double adt=HUGE_VAL;
+ unsigned char*skip=built?malloc((size_t)R.nr):NULL;double*bd=built?malloc((size_t)R.nr*sizeof(double)):NULL,*dr=built?calloc((size_t)R.nr,sizeof(double)):NULL;
+ if(built&&skip&&bd&&dr){
+  for(int s=0;s<R.nr;s++)skip[s]=(unsigned char)(R.depth[s]!=0);
+  gfs_var_slow_bound_set(HUGE_VAL);gfs_var_bound_mask(skip);
+  ok=gfs_vp_region_evaluate(&R,c,loc,0);
+  gfs_var_bound_mask(gfs_vp_stage_skip);
+  failure=R.audit.failure;
+  if(ok){adt=R.audit.dt;depth=gfs_vp_block_depth(&R);
+   if(!gfs_var_cell_bounds(R.w,bd))for(int s=0;s<R.nr;s++)bd[s]=NAN;
+   if(scalar&&!gfs_var_pressure_get_dye_rate(R.w,dr))for(int s=0;s<R.nr;s++)dr[s]=NAN;}
+ }else if(!built)failure=900+gfs_vp_region_why;
+ const double t3=MPI_Wtime();
+ fprintf(stderr,"[DIST_TEST] rank %d: box %.6g %.6g - %.6g %.6g own %d halo %d built %d ok %d failure %d where %d material %d slots %d\n",rank,lo[0],lo[1],hi[0],hi[1],nq,npad,built,ok,failure,gfs_vp_region_why,built?R.nr:0,built?R.nt:0);
+ /* own cells of this rank */
+ GfsVpDistRec*rec=malloc((size_t)(nq>0?nq:1)*sizeof(*rec));if(!rec)MPI_Abort(comm,99);
+ int nrec=0;
+ if(ok)for(int s=0;s<R.nr;s++)if(R.depth[s]==0){const int i=R.cell[s];const GfsVarPressureState*st=loc+i;const GfsVarPressureRate*rt=R.r+s;
+  rec[nrec].id=lid[i];double*v=rec[nrec].v;
+  v[0]=st->V;v[1]=st->P;v[2]=st->K;v[3]=st->U;v[4]=st->W;v[5]=rt->force[0];v[6]=rt->force[1];v[7]=rt->Wdot;v[8]=rt->Vdot;v[9]=rt->Kdot;v[10]=rt->heat;
+  v[11]=bd[s];v[12]=dr[s];v[13]=rt->fraction_rate;v[14]=st->x[0];v[15]=st->x[1];
+  v[16]=fmin(fmin(st->x[0]-lo[0],hi[0]-st->x[0]),fmin(st->x[1]-lo[1],hi[1]-st->x[1]))/h;v[17]=rank;nrec++;}
+ double tl[4]={t1-t0,t2-t1,t3-t2,(double)R.nt},tm[4];MPI_Reduce(tl,tm,4,MPI_DOUBLE,MPI_MAX,0,comm);
+ long long cnt[8]={nq,npad,count[0],count[1],count[2],badpos,missing,R.nt},cs[8];MPI_Reduce(cnt,cs,8,MPI_LONG_LONG,MPI_SUM,0,comm);
+ int iv[2]={ok?depth:-1,ok?0:1},im[2];{int a=ok?depth:INT_MAX;MPI_Reduce(&a,im,1,MPI_INT,MPI_MIN,0,comm);MPI_Reduce(iv+1,im+1,1,MPI_INT,MPI_SUM,0,comm);}
+ double amin;MPI_Reduce(&adt,&amin,1,MPI_DOUBLE,MPI_MIN,0,comm);
+ int*rc=rank==0?malloc((size_t)ranks*sizeof(int)):NULL,*ro=rank==0?malloc((size_t)ranks*sizeof(int)):NULL;
+ int bytes=nrec*(int)sizeof(*rec);MPI_Gather(&bytes,1,MPI_INT,rc,1,MPI_INT,0,comm);
+ GfsVpDistRec*all=NULL;long tot=0;
+ if(rank==0){for(int r=0;r<ranks;r++){ro[r]=(int)tot;tot+=rc[r];}all=malloc((size_t)(tot>0?tot:1));if(!all)MPI_Abort(comm,99);}
+ MPI_Gatherv(rec,bytes,MPI_BYTE,all,rc,ro,MPI_BYTE,0,comm);
+ if(rank==0){
+  /* the reference: the whole mesh of the same state, fresh workspace, face horizon 0, no bound mask */
+  GfsVarPressureState*b0=malloc((size_t)n*sizeof(*b0));GfsVarPressureRate*r0=malloc((size_t)n*sizeof(*r0));GfsVarPressureAudit a0={0};
+  double*bd0=malloc((size_t)n*sizeof(double)),*dr0=calloc((size_t)n,sizeof(double));unsigned char*seen=calloc((size_t)n,1);
+  if(!b0||!r0||!bd0||!dr0||!seen)MPI_Abort(comm,99);
+  for(int i=0;i<n;i++)b0[i]=gfs_vp_dist_state(p+i,c->gamma);
+  GfsVarPressureWorkspace*w0=gfs_var_pressure_create(c);const char*coord=getenv("LAG_VAR_EXTENSIVE_ENERGY");
+  if(!w0||!gfs_var_set_extensive(w0,coord&&!strcmp(coord,"1")))MPI_Abort(comm,99);
+  if(scalar&&!gfs_var_pressure_set_dye(w0,dye_all))MPI_Abort(comm,99);
+  gfs_var_face_horizon(w0,0);gfs_var_bound_mask(gfs_vp_stage_skip);
+  const double tr0=MPI_Wtime();const int ok0=gfs_var_pressure_evaluate(w0,b0,r0,&a0);const double tr1=MPI_Wtime();
+  if(ok0){if(!gfs_var_cell_bounds(w0,bd0))for(int i=0;i<n;i++)bd0[i]=NAN;if(scalar)gfs_var_pressure_get_dye_rate(w0,dr0);}
+  static const char*name[14]={"V","P","K","U","W","Fx","Fy","Wdot","Vdot","Kdot","heat","bound","dye rate","fraction rate"};
+  double sc[14]={0},dev[14]={0};long dup=0,nfound=0,unknown=0;
+  for(int i=0;i<n&&ok0;i++){const double v[14]={b0[i].V,b0[i].P,b0[i].K,b0[i].U,b0[i].W,r0[i].force[0],r0[i].force[1],r0[i].Wdot,r0[i].Vdot,r0[i].Kdot,r0[i].heat,bd0[i],dr0[i],r0[i].fraction_rate};
+   for(int k=0;k<14;k++)if(isfinite(v[k]))sc[k]=fmax(sc[k],fabs(v[k]));}
+  const long nr_all=tot/(long)sizeof(GfsVpDistRec);
+  for(long t=0;t<nr_all&&ok0;t++){const long long*f=bsearch(&all[t].id,pid,n,sizeof(long long),gfs_vp_dist_ll_order);
+   if(!f){unknown++;continue;}const int i=(int)(f-pid);if(seen[i]){dup++;continue;}seen[i]=1;nfound++;
+   const double v[14]={b0[i].V,b0[i].P,b0[i].K,b0[i].U,b0[i].W,r0[i].force[0],r0[i].force[1],r0[i].Wdot,r0[i].Vdot,r0[i].Kdot,r0[i].heat,bd0[i],dr0[i],r0[i].fraction_rate};
+   for(int k=0;k<14;k++){const double d=fabs(all[t].v[k]-v[k]);if(isfinite(d))dev[k]=fmax(dev[k],d);else if(isfinite(v[k])||isfinite(all[t].v[k]))dev[k]=INFINITY;}}
+  fprintf(stderr,"[DIST_TEST] ranks %d, halo %.3g spacings (material band %.3g, samples %.3g): own %lld (n %d), halo copies %lld = material %lld + alias %lld + samples %lld, slots %lld (%.3f n); halo copies with a wrong image or state %lld, unknown ids %lld\n",
+   ranks,wsp,wsp-dsp,dsp,cs[0],n,cs[1],cs[2],cs[3],cs[4],cs[7],(double)cs[7]/n,cs[5],cs[6]);
+  fprintf(stderr,"[DIST_TEST] blocks failed %d, rings from the own cells to the open edge >= %d; slowest rank: ppadding %.4f s, build %.4f s, evaluate %.4f s; whole mesh on rank 0: ok %d, %.4f s\n",
+   im[1],im[0]==INT_MAX?-1:im[0],tm[0],tm[1],tm[2],ok0,tr1-tr0);
+  fprintf(stderr,"[DIST_TEST] own cells compared %ld of %d (duplicates %ld, unknown %ld); step bound: whole %.17g, minimum of the blocks %.17g\n",nfound,n,dup,unknown,a0.dt,amin);
+  for(int k=0;k<14;k++)fprintf(stderr,"[DIST_TEST]   %-13s max |block - whole| / max|whole| = %.3e\n",name[k],sc[k]>0?dev[k]/sc[k]:dev[k]);
+  {long nbad=0;double hist[8]={0};long hn[8]={0};      /* cells with a wrong volume, by distance to the edge of the own box (mean spacings) */
+   for(long t=0;t<nr_all&&ok0;t++){const long long*f=bsearch(&all[t].id,pid,n,sizeof(long long),gfs_vp_dist_ll_order);if(!f)continue;const int i=(int)(f-pid);
+    const double rel=fabs(all[t].v[0]/b0[i].V-1);const int bin=all[t].v[16]<1?0:all[t].v[16]<2?1:all[t].v[16]<4?2:all[t].v[16]<8?3:all[t].v[16]<16?4:all[t].v[16]<32?5:all[t].v[16]<64?6:7;
+    hn[bin]++;hist[bin]=fmax(hist[bin],rel);
+    if(rel>1e-8&&nbad++<8)fprintf(stderr,"[DIST_TEST]   wrong V: id %lld rank %.0f at %.6f %.6f, %.2f spacings inside the own box, V block %.6e whole %.6e (stored %.6e)\n",all[t].id,all[t].v[17],all[t].v[14],all[t].v[15],all[t].v[16],all[t].v[0],b0[i].V,p[i].weight_thermal.V);}
+   fprintf(stderr,"[DIST_TEST]   cells with |V_block/V_whole-1|>1e-8: %ld; max by distance to the box edge (<1,<2,<4,<8,<16,<32,<64,>=64 spacings): %.1e(%ld) %.1e(%ld) %.1e(%ld) %.1e(%ld) %.1e(%ld) %.1e(%ld) %.1e(%ld) %.1e(%ld)\n",
+    nbad,hist[0],hn[0],hist[1],hn[1],hist[2],hn[2],hist[3],hn[3],hist[4],hn[4],hist[5],hn[5],hist[6],hn[6],hist[7],hn[7]);}
+  gfs_var_pressure_destroy(w0);free(b0);free(r0);free(bd0);free(dr0);free(seen);
+ }
+ free(rc);free(ro);free(all);free(rec);free(skip);free(bd);free(dr);
+ gfs_vp_region_free(&R);
+ gfs_vp_region_dye=NULL;free(loc);free(lid);free(dl);free(pid);my_free(pad);free(dd);
+}
