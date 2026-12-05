@@ -118,6 +118,11 @@ void gfs_var_halo_sync(void(*f)(void*,double*),void*ctx){vp_halo_sync=f;vp_halo_
  * the block's outer faces (halo cells only; zero on the periodic whole mesh) is left out. */
 static void(*vp_halo_sum)(void*,long double*,int)=NULL;static const unsigned char*vp_halo_own=NULL;
 void gfs_var_halo_reduce(void(*sum)(void*,long double*,int),const unsigned char*own){vp_halo_sum=sum;vp_halo_own=own;}
+/* ABORT (2026-12-06): a host callback that learns that another rank's evaluation failed sets this flag instead of
+ * exchanging; the sweeps stop and the closure returns failure, so every rank leaves the evaluation together. */
+static int vp_halo_abort=0;
+void gfs_var_halo_abort(int v){vp_halo_abort=v;}
+int gfs_var_halo_aborted(void){return vp_halo_abort;}
 static void vp_closure_sums(int n,const double*load,const double*y,const double*heat,long double out[3]){
  long double a=0,b=0,c=0;
  for(int i=0;i<n;i++){if(vp_halo_own&&!vp_halo_own[i])continue;a+=load[i]*y[i];b+=heat[i];c+=fabs(load[i]*y[i]);}
@@ -842,7 +847,7 @@ static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,d
    }
   }
   shared_block_solve(g,res,x);
-  if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
+  if(vp_halo_sync){vp_halo_sync(vp_halo_ctx,x);if(vp_halo_abort)break;}
   #pragma omp parallel for schedule(static) if(n>2048)
   for(int i=0;i<n;i++)y[i]+=.5*x[i];   /* x = x_it */
   if(2*it<sweeps)for(int i=0;i<n;i++){
@@ -885,7 +890,7 @@ static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*r
  for(int it=0;it<sweeps;it++){
   shared_residual(g,load,y,res);
   shared_block_solve(g,res,x);
-  if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
+  if(vp_halo_sync){vp_halo_sync(vp_halo_ctx,x);if(vp_halo_abort)break;}
   #pragma omp parallel for schedule(static)
   for(int i=0;i<n;i++)y[i]+=.5*x[i];   /* x = x_it */
   if(2*it<sweeps){
@@ -1010,7 +1015,7 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
   for(int it=0;it<sweeps;it++){
    shared_residual(g,g->trace,g->kin,res);
    shared_block_solve(g,res,x);
-   if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
+   if(vp_halo_sync){vp_halo_sync(vp_halo_ctx,x);if(vp_halo_abort)break;}
    #pragma omp parallel for schedule(static) if(n>2048)
    for(int i=0;i<n;i++)g->kin[i]+=.5*x[i];
   }
@@ -1026,7 +1031,9 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
      for(int i=0;i<n;i++)if(dH[i]>0)g->kin[i]+=.5*(vp_vflux[i]-Ha[i])/dH[i];
     }
     free(Ha);free(dH);}}
+  if(vp_halo_abort)return 0;      /* distributed blocks: another rank failed */
   local_slip(g,sweeps,g->load,res,x,y,heat,&xheat);
+  if(vp_halo_abort)return 0;
   for(int k=0;k<g->nf;k++)g->lam[k]=0;
   if(vp_ownership_local()){
    int any=0,*na=g->fixed;double *nu=g->work;   /* work has ne+n entries */
@@ -1081,7 +1088,7 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
    }
   }
   vp_weight_external+=xheat;g->xheat=xheat;
-  if(vp_halo_sync){long double v[3];vp_closure_sums(n,g->load,y,heat,v);      /* distributed blocks (see vp_closure_sums) */
+  if(vp_halo_sync){long double v[3];vp_closure_sums(n,g->load,y,heat,v);if(vp_halo_abort)return 0;      /* distributed blocks (see vp_closure_sums) */
    long double ly=v[0],hs=v[1]-cheat,sc=v[2];
    if(vp_heat_exact()&&hs+cheat>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=(ly+cheat)/(hs+cheat);for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
    if(fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)&&!vp_volume_graph()){fprintf(stderr,"[weight local] heat identity defect %Lg of %Lg (all ranks)\n",ly-hs,sc);return 0;}}
@@ -1247,10 +1254,12 @@ static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,Fa
             shared_pairs(&g2);
             if(!shared_full(&g2)){shared_free(&g2);return 0;}
             local_slip(&g2,sweeps,g2.load,res,x,y,heat,&xheat);
+            if(vp_halo_abort){shared_free(&g2);return 0;}
             vp_weight_external+=xheat;
             if(vp_halo_sync){long double v[3];vp_closure_sums(n,g2.load,y,heat,v);ly=v[0];hs=v[1];sc=v[2];xheat=0;      /* distributed blocks */
+             if(vp_halo_abort){shared_free(&g2);return 0;}
              if(vp_heat_exact()&&hs>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=ly/hs;for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);
-              vp_closure_sums(n,g2.load,y,heat,v);hs=v[1];}}
+              vp_closure_sums(n,g2.load,y,heat,v);hs=v[1];if(vp_halo_abort){shared_free(&g2);return 0;}}}
             else{
             for(int i=0;i<n;i++){ly+=g2.load[i]*y[i];hs+=heat[i];sc+=fabs(g2.load[i]*y[i]);}
             if(vp_heat_exact()&&hs>0&&fabsl(ly-hs-xheat)<=1e-6L*fmaxl(sc,1e-300L)){   /* GFS_VAR_HEAT_EXACT: heat = slip work exactly */

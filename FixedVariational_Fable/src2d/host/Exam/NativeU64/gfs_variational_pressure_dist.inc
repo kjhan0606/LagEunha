@@ -83,6 +83,7 @@ static int gfs_vp_dist_block_build(GfsVpRegion*R,const GfsVarPressureConfig*c,in
  * the local closure. */
 extern void gfs_var_halo_sync(void(*)(void*,double*),void*);
 extern void gfs_var_halo_reduce(void(*)(void*,long double*,int),const unsigned char*);
+extern void gfs_var_halo_abort(int);extern int gfs_var_halo_aborted(void);
 typedef struct{
  MPI_Comm comm;int ranks,nsend,nrecv;
  int*scnt,*sdsp,*rcnt,*rdsp,*sidx,*ridx;double*sbuf,*rbuf;
@@ -91,8 +92,15 @@ typedef struct{
 static void gfs_vp_halo_plan_free(GfsVpHaloPlan*P){
  free(P->scnt);free(P->sdsp);free(P->rcnt);free(P->rdsp);free(P->sidx);free(P->ridx);free(P->sbuf);free(P->rbuf);memset(P,0,sizeof(*P));
 }
+/* FAILURE-SAFE PROTOCOL (2026-12-06): every collective of a block evaluation starts with the status of all ranks (MAX of
+ * a failure flag). A rank whose evaluation failed takes part in exactly one status reduction, with the flag set; the
+ * others meet it in their next status reduction (inside the evaluation, or the final one after it), stop exchanging
+ * (gfs_var_halo_abort) and leave the evaluation with a failure too. So every rank sees the same outcome and the runner
+ * can retry the step instead of ending the job. */
+static int gfs_vp_halo_status(MPI_Comm comm,int failed){int f=failed?1:0;MPI_Allreduce(MPI_IN_PLACE,&f,1,MPI_INT,MPI_MAX,comm);return f;}
 static void gfs_vp_halo_sync_cb(void*ctx,double*v){
  GfsVpHaloPlan*P=ctx;const double t0=MPI_Wtime();
+ if(gfs_vp_halo_status(P->comm,0)){gfs_var_halo_abort(1);P->seconds+=MPI_Wtime()-t0;return;}
  for(int k=0;k<P->nsend;k++)P->sbuf[k]=v[P->sidx[k]];
  MPI_Alltoallv(P->sbuf,P->scnt,P->sdsp,MPI_DOUBLE,P->rbuf,P->rcnt,P->rdsp,MPI_DOUBLE,P->comm);
  for(int k=0;k<P->nrecv;k++)v[P->ridx[k]]=P->rbuf[k];
@@ -101,6 +109,7 @@ static void gfs_vp_halo_sync_cb(void*ctx,double*v){
 /* sums of the closure identities over the own cells of all ranks */
 static void gfs_vp_halo_sum_cb(void*ctx,long double*v,int k){
  GfsVpHaloPlan*P=ctx;const double t0=MPI_Wtime();
+ if(gfs_vp_halo_status(P->comm,0)){gfs_var_halo_abort(1);P->seconds+=MPI_Wtime()-t0;return;}
  MPI_Allreduce(MPI_IN_PLACE,v,k,MPI_LONG_DOUBLE,MPI_SUM,P->comm);
  P->seconds+=MPI_Wtime()-t0;
 }
@@ -425,10 +434,17 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  for(int q=0;q<R->nr;q++){skip[q]=(unsigned char)(R->depth[q]!=0);ownm[q]=(unsigned char)(R->depth[q]==0);}
  const double ex0=B->sweep.seconds;
  gfs_var_slow_bound_set(HUGE_VAL);gfs_var_bound_mask(skip);
- gfs_var_halo_sync(gfs_vp_halo_sync_cb,&B->sweep);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,ownm);
- const int ok=gfs_vp_region_evaluate(R,c,B->loc,gfs_var_face_horizon_get(w));
- gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);gfs_vp_region_dye=NULL;
- if(!ok){fprintf(stderr,"[DIST] rank %d: block evaluation failed, failure %d (the job stops: the other ranks would wait in the exchange)\n",rank,R->audit.failure);MPI_Abort(comm,99);}
+ gfs_var_halo_sync(gfs_vp_halo_sync_cb,&B->sweep);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,ownm);gfs_var_halo_abort(0);
+ /* GFS_VAR_DIST_FAIL_TEST=<rank>,<evaluation> (DIAGNOSTIC): that rank reports a failure of that evaluation without evaluating */
+ static long nev=0;nev++;int inject=0;{static int fr=-2;static long fe=0;if(fr==-2){const char*e=getenv("GFS_VAR_DIST_FAIL_TEST");fr=-1;if(e)sscanf(e,"%d,%ld",&fr,&fe);}inject=fr==rank&&nev==fe;}
+ int ok=inject?0:gfs_vp_region_evaluate(R,c,B->loc,gfs_var_face_horizon_get(w));
+ const int aborted=gfs_var_halo_aborted();
+ gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);gfs_vp_region_dye=NULL;gfs_var_halo_abort(0);
+ if(ok)ok=!gfs_vp_halo_status(comm,0);      /* the last status: did another rank fail after our last exchange? */
+ else if(!aborted)gfs_vp_halo_status(comm,1);      /* our own failure: tell the others (they wait in a status reduction) */
+ if(!ok){
+  if(!aborted||inject)fprintf(stderr,"[DIST] rank %d: block evaluation %ld failed (failure %d%s); every rank retries the step\n",rank,nev,inject?-1:R->audit.failure,inject?", injected":"");
+  free(skip);free(ownm);free(bd);free(sg);memset(a,0,sizeof(*a));a->failure=inject?50:(R->audit.failure?R->audit.failure:51);a->dt=HUGE_VAL;return 0;}
  if(gfs_vp_mb_scalar&&!(gfs_var_pressure_get_dye_rate(R->w,B->drate)&&gfs_var_pressure_set_dye_rate(w,B->drate))){fprintf(stderr,"[DIST] rank %d: dye rate\n",rank);MPI_Abort(comm,99);}
  const double t2=MPI_Wtime();
  if(!gfs_var_cell_bounds(R->w,bd)||!gfs_var_cell_signal(R->w,sg)){fprintf(stderr,"[DIST] rank %d: cell bounds\n",rank);MPI_Abort(comm,99);}
