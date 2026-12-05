@@ -86,6 +86,42 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
  long*foff=malloc((size_t)(n+1)*sizeof(long));double*pq=NULL,*lam=calloc((size_t)n,sizeof(double)),*Si=malloc((size_t)n*sizeof(double)),*lamc=calloc((size_t)n,sizeof(double)),*lbest=calloc((size_t)n,sizeof(double)),*lv=calloc((size_t)n,sizeof(double)),*phi=malloc((size_t)n*sizeof(double));
  if(foff){foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;pq=malloc(2*(size_t)foff[n]*sizeof(double)+8);}
  if(!foff||!pq||!lam||!Si||!lamc||!lbest||!lv||!phi){free(foff);free(pq);free(lam);free(Si);free(lamc);free(lbest);free(lv);free(phi);return 0;}
+ /* GFS_VAR_DIFF_LIMIT_ROWSUM=1 (TEST, 2026-12-06, Astra consultation 8): the limits act on ROW SUMS, so that no cell can
+  * receive more than the step carries from several limited contributions together, and nothing is left out of the bound.
+  * Conduction: psi_i = min(1, x0 / sum_f h k0_f (1/m_i + 1/m_j)), face factor min(psi_i, psi_j) (symmetric: exact
+  * transfer). Stress: R_k = full row sum of the viscous operator of cell k (own term + the terms of every cell whose
+  * stencil contains k); phi_i = min(1, x1/(h R_k)) over cell i and its neighbours k, so every scaled row sum is <= x1/h;
+  * the heat of cell i is scaled with its stress (exact identity). Heun stability: h lambda <= 2 max row sum h <= 2 x1. */
+ static int rs=-1;if(rs<0){const char*e=getenv("GFS_VAR_DIFF_LIMIT_ROWSUM");rs=e&&!strcmp(e,"1");}
+ double*phis=NULL,*psi=NULL;
+ if(rs&&hz>0){
+  double*Rr=calloc((size_t)n,sizeof(double)),*Xr=calloc((size_t)n,sizeof(double));phis=malloc((size_t)n*sizeof(double));psi=malloc((size_t)n*sizeof(double));
+  if(!Rr||!Xr||!phis||!psi){free(Rr);free(Xr);free(phis);free(psi);free(foff);free(pq);free(lam);free(Si);free(lamc);free(lbest);free(lv);free(phi);return 0;}
+  #pragma omp parallel for if(n>1024) schedule(static)
+  for(int i=0;i<n;i++){      /* S_i and the own term, as in the loop below */
+   const GfsFvGeometry*g=w->mesh.geometry+i;const double*b=w->visc[i];double S=0,gx=0,gy=0,Sw=0,X=0;
+   for(int k=0;k<g->faces;k++){
+    const GfsFvNativeFace*f=g->face+k;const double z=f->area/f->distance;
+    const double ax=z*(b[0]*f->r[0]+b[1]*f->r[1]),ay=z*(b[1]*f->r[0]+b[2]*f->r[1]);
+    S+=hypot(ax,ay);gx+=ax;gy+=ay;if(f->j<0)Sw+=hypot(ax,ay);
+    if(chi>0&&f->j>=0){const GfsVarPressureState*sj=vp_cyl_state(w,s,f->j);const int jc=f->j<n?f->j:(w->alias&&w->alias[f->j]>=0?w->alias[f->j]:-1);
+     const double k0=chi*.5*(s[i].m/s[i].V+sj->m/sj->V)*f->area/f->distance;X+=hz*k0*(jc>=0?1/s[i].m+1/s[jc].m:1/s[i].m);}
+   }
+   Si[i]=S+hypot(gx,gy);Rr[i]=2*nu*Si[i]*(hypot(gx,gy)+Sw);Xr[i]=X;
+  }
+  for(int i=0;i<n;i++){      /* the terms of cell i in the rows of its neighbours (serial: deterministic sums) */
+   const GfsFvGeometry*g=w->mesh.geometry+i;const double*b=w->visc[i];
+   for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;const int j=f->j,ja=j<0?-1:j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);if(ja<0)continue;
+    const double z=f->area/f->distance;Rr[ja]+=2*nu*s[i].m/s[ja].m*Si[i]*z*hypot(b[0]*f->r[0]+b[1]*f->r[1],b[1]*f->r[0]+b[2]*f->r[1]);}
+  }
+  #pragma omp parallel for if(n>1024) schedule(static)
+  for(int i=0;i<n;i++){
+   const GfsFvGeometry*g=w->mesh.geometry+i;double f0=hz*Rr[i]>x1?x1/(hz*Rr[i]):1;
+   for(int k=0;k<g->faces;k++){const int j=g->face[k].j,ja=j<0?-1:j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);if(ja>=0&&hz*Rr[ja]>x1)f0=fmin(f0,x1/(hz*Rr[ja]));}
+   phis[i]=f0;psi[i]=Xr[i]>x0?x0/Xr[i]:1;
+  }
+  free(Rr);free(Xr);
+ }
 #pragma omp parallel for if(n>1024) schedule(static)
  for(int i=0;i<n;i++){
   const GfsFvGeometry*g=w->mesh.geometry+i;double*b=w->visc[i];double S=0,gx=0,gy=0,Sw=0;
@@ -101,7 +137,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
    const double z=f->area/f->distance;
    M=fmax(M,2*nu*s[i].m/s[ja].m*Si[i]*z*hypot(b[0]*f->r[0]+b[1]*f->r[1],b[1]*f->r[0]+b[2]*f->r[1]));
   }
-  phi[i]=(hz>0&&hz*M>x1)?x1/(hz*M):1;
+  phi[i]=phis?phis[i]:((hz>0&&hz*M>x1)?x1/(hz*M):1);
   if(phi[i]<1){b[3]*=phi[i];b[4]*=phi[i];b[5]*=phi[i];b[6]*=phi[i];}
   r[i].heat+=b[6];
   for(int k=0;k<g->faces;k++){
@@ -109,7 +145,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
    const double ax=z*(b[0]*f->r[0]+b[1]*f->r[1]),ay=z*(b[1]*f->r[0]+b[2]*f->r[1]);
    pq[2*(foff[i]+k)]=b[3]*ax+b[4]*ay;pq[2*(foff[i]+k)+1]=b[4]*ax+b[5]*ay;
   }
-  lam[i]=phi[i]*own;if(phi[i]<1)lv[i]=lam[i];
+  lam[i]=phi[i]*own;if(phi[i]<1&&!phis)lv[i]=lam[i];
   /* explicit diffusion bound, cell by cell (row sums of G^T 2 nu m G / m; 8 nu / h^2 on a square lattice): the row of
    * cell k takes its own stress (above) and the stress of every cell i of which it is a neighbour (below) */
  }
@@ -126,7 +162,8 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
     if(chi>0){      /* conduction: each side of a face carries half of the flux (a face listed by one side only stays conservative) */
      const GfsVarPressureState*sj=vp_cyl_state(w,s,j);const int jc=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);
      const double k0=chi*.5*(s[i].m/s[i].V+sj->m/sj->V)*f->area/f->distance;
-     const double x=hz*k0*(jc>=0?1/s[i].m+1/s[jc].m:1/s[i].m);const int lim=x>x0;const double kf=lim?k0*x0/x:k0;
+     const double x=hz*k0*(jc>=0?1/s[i].m+1/s[jc].m:1/s[i].m);const int lim=psi?0:x>x0;
+     const double kf=psi?k0*(jc>=0?fmin(psi[i],psi[jc]):psi[i]):(lim?k0*x0/x:k0);
      const double q=kf*(sj->P*sj->V/sj->m-s[i].P*s[i].V/s[i].m)/g1;
      if(jc>=0){r[i].heat+=.5*q;r[jc].heat-=.5*q;lamc[i]+=kf/s[i].m;lamc[jc]+=kf/s[jc].m;
       if(lim){lbest[i]+=kf/s[i].m;lbest[jc]+=kf/s[jc].m;}}
@@ -136,7 +173,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
     if(ja>=0){const int j=ja;r[j].force[0]-=vp_sign(f->mirror,0)*fx;r[j].force[1]-=vp_sign(f->mirror,1)*fy;
      const double z=f->area/f->distance,*b=w->visc[i];
      const double add=phi[i]*2*nu*s[i].m/s[j].m*Si[i]*z*hypot(b[0]*f->r[0]+b[1]*f->r[1],b[1]*f->r[0]+b[2]*f->r[1]);
-     lam[j]+=add;if(phi[i]<1)lv[j]+=add;}
+     lam[j]+=add;if(phi[i]<1&&!phis)lv[j]+=add;}
     else{const GfsVarPressureState*sj=vp_cyl_state(w,s,j);ext+=fx*vp_sign(f->mirror,0)*sj->v[0]+fy*vp_sign(f->mirror,1)*sj->v[1];}
    }
   }
@@ -150,7 +187,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
      fprintf(stderr,"[VISC_BOUND]   face j %d A %.4e d %.4e |a| %.4e\n",f->j,f->area,f->distance,z*hypot(b[0]*f->r[0]+b[1]*f->r[1],b[1]*f->r[0]+b[2]*f->r[1]));}}}}
  double bound=0;
  for(int i=0;i<n;i++){const double l=fmax(lam[i]-lv[i],lamc[i]-lbest[i]);bound=fmax(bound,l);if(vp_cell_dt&&l>0)vp_cell_dt[i]=fmin(vp_cell_dt[i],1/l);}
- free(foff);free(pq);free(lam);free(Si);free(lamc);free(lbest);free(lv);free(phi);
+ free(foff);free(pq);free(lam);free(Si);free(lamc);free(lbest);free(lv);free(phi);free(phis);free(psi);
  vp_visc_external=(double)ext;
  if(bound>0)a->dt=fmin(a->dt,1/bound);
  if(w->noclip)return 1;      /* a patch: the wall force and its report belong to the whole mesh */

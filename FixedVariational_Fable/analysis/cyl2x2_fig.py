@@ -13,7 +13,8 @@ for f in ('/home/kjhan/.fonts/NotoSansCJKkr-Regular.otf',):
 plt.rcParams.update({'font.family': 'Noto Sans CJK KR', 'axes.unicode_minus': False, 'font.size': 10})
 R = Path('/gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1/runs/cyl2x2')
 cases = [('A_base', 'A: 현재 접촉 + 상한 (생산과 같음)', 'k'), ('B_elastic', 'B: 탄성 접촉 + 상한', '#d62728'),
-         ('C_nocap', 'C: 현재 접촉, 상한 없음', '#1f77b4'), ('D_elastic_nocap', 'D: 탄성 접촉, 상한 없음', '#2ca02c')]
+         ('C_nocap', 'C: 현재 접촉, 상한 없음', '#1f77b4'), ('D_elastic_nocap', 'D: 탄성 접촉, 상한 없음', '#2ca02c'),
+         ('E_rowsum', 'E: 현재 접촉, 행 합 상한 (v212 시험)', '#9467bd')]
 data = {}
 for key, lab, col in cases:
     t, d, ap, g1, g2 = [], [], [], [], []
@@ -52,7 +53,7 @@ c.set_ylabel('벽(다각형)까지 거리 / h (두 생성점 중 작은 쪽)'); 
 e.set_ylabel('재시도된 실패 수 (누적)'); e.set_title('(d) 실패 (BLOCK_KDK_FAIL) 누적', loc='left'); e.legend(fontsize=8); e.grid(alpha=.3)
 for x in (a, b, c, e):
     x.set_xlabel('t')
-fig.suptitle('원기둥 Re 20, t=10 재시작 2×2 실험 (아스트라 자문 8): 접촉 규칙 × 확산 상한', fontsize=11.5)
+fig.suptitle('원기둥 Re 20, t=10 재시작 실험 (아스트라 자문 8): 접촉 규칙 × 확산 상한, E = 행 합 상한', fontsize=11.5)
 fig.tight_layout(rect=(0, 0, 1, .96)); fig.savefig(sys.argv[1], dpi=140); print('wrote', sys.argv[1])
 for key, v in data.items():
     ct = v['contacts']
