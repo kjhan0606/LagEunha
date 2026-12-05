@@ -153,6 +153,24 @@ static double gfs_material_ssprk2_mpi(SimParameters*s,
  treevorork4particletype*(*cells)(SimParameters*,int,int,int*),
  void(*linked)(SimParameters*,postype,postype,postype,postype,postype,void(*)(SimParameters*,postype)),
  void(*post)(SimParameters*)){
+ /* GFS_VAR_PPADDING_PROBE=<w> (DIAGNOSTIC, 2026-12-05, distributed design): time of the k-section halo exchange
+  * ppadding() of the original code on the distributed particles, halo width = w mean spacings; first step only. */
+ {static int done=0;const char*e=getenv("GFS_VAR_PPADDING_PROBE");
+  if(e&&!done&&NID(s)>1){done=1;
+   long long nl=VORO_NP(s),nt=0;MPI_Allreduce(&nl,&nt,1,MPI_LONG_LONG,MPI_SUM,MPI_COMM(s));
+   const double hh=sqrt((SIMBOX(s).x.max-SIMBOX(s).x.min)*(SIMBOX(s).y.max-SIMBOX(s).y.min)/(double)nt);
+   char*tok,*copy=strdup(e);
+   for(tok=strtok(copy,",");tok;tok=strtok(NULL,",")){const double wc=atof(tok);if(!(wc>0))continue;
+    double tmin=HUGE_VAL,tsum=0;ptrdiff_t np=0;
+    for(int it=0;it<6;it++){void*pad=NULL;ptrdiff_t npad=0;
+     MPI_Barrier(MPI_COMM(s));const double t0=MPI_Wtime();
+     ppadding(VORORK4_TBP(s),VORO_NP(s),&pad,&npad,TVORORK4_DDINFO(s),NDDINFO(s),SIMBOX(s),(postype)(wc*hh),&GRIDINFO(s),2);
+     double dt=MPI_Wtime()-t0;MPI_Allreduce(MPI_IN_PLACE,&dt,1,MPI_DOUBLE,MPI_MAX,MPI_COMM(s));
+     if(it>0){tmin=fmin(tmin,dt);tsum+=dt;}np=npad;my_free(pad);}
+    long long npl=np,npt=0;MPI_Allreduce(&npl,&npt,1,MPI_LONG_LONG,MPI_SUM,MPI_COMM(s));
+    if(MYID(s)==0)fprintf(stderr,"[PPADDING_PROBE] ranks %d particles %lld bytes/particle %d width %.3g spacings: halo particles %lld (%.3f n), time min %.5f s mean %.5f s (5 calls, slowest rank)\n",
+     NID(s),nt,(int)TVORORK4_DDINFO(s)[0].n_size,wc,npt,(double)npt/nt,tmin,tsum/5);}
+   free(copy);}}
  void*ticket=NULL;SimParameters*view=gfs_material_mpi_view_begin(s,&ticket);
  double h=gfs_material_ssprk2_native(view,padding,neighbors,cells,linked,post);
  if(ticket){double bounds[2]={h,-h};MPI_Allreduce(MPI_IN_PLACE,bounds,2,MPI_DOUBLE,MPI_MIN,MPI_COMM(s));if(bounds[0]!=-bounds[1])MPI_Abort(MPI_COMM(s),99);}
