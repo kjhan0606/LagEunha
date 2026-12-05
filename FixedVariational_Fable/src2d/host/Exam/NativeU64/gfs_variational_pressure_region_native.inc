@@ -98,8 +98,74 @@ static long gfs_vp_region_count(const GfsVarPressureWorkspace*wg,int n,const uns
  }
  return bad?-1:nm;
 }
-/* seed[i]!=0 marks the seed cells; x = positions of the state the geometry of wg was built for */
 static int gfs_vp_region_why=0;      /* where the last patch build failed (diagnostic) */
+/* slots are listed: allocate the states and create the operator of the region */
+static int gfs_vp_region_finish(GfsVpRegion*R,const GfsVarPressureConfig*c,double h){
+ R->sites=malloc((size_t)R->nt*sizeof(*R->sites));R->s=malloc((size_t)R->nr*sizeof(*R->s));R->r=malloc((size_t)R->nr*sizeof(*R->r));
+ if(!R->sites||!R->s||!R->r||R->nr<2||R->nt<=R->nr){gfs_vp_region_why=12;return 0;}
+ GfsVarPressureConfig cr=*c;cr.n=R->nr;cr.bc[0]=cr.bc[1]=2;cr.gravity[0]=cr.gravity[1]=0;
+ cr.L[0]=cr.L[1]=h*sqrt((double)R->nr);
+ R->re=gfs_vp_region_re;
+ {extern int gfs_var_pressure_create_inviscid;gfs_var_pressure_create_inviscid=R->re?2:1;R->w=gfs_var_pressure_create(&cr);gfs_var_pressure_create_inviscid=0;}
+ if(!R->w)gfs_vp_region_why=99;
+ /* FIX 2026-11-30: the patch workspace takes the energy variable of the whole-mesh workspace (the runner sets it from
+  * LAG_VAR_EXTENSIVE_ENERGY after the creation). Without this a patch evaluation computed the pressure from the
+  * entropy of the last whole-mesh evaluation instead of the thermal energy handed to it, so the heating of the ticks
+  * between two whole evaluations (shocks, slip) did not reach the pressure until the macro step ended. */
+ {extern int gfs_var_set_extensive(GfsVarPressureWorkspace*,int);const char*coord=getenv("LAG_VAR_EXTENSIVE_ENERGY");
+  static int nofix=-1;if(nofix<0){const char*e=getenv("GFS_VAR_REGION_ENTROPY_BUG");nofix=e&&!strcmp(e,"1");}      /* =1 reproduces the runs before the fix */
+  if(R->w&&!nofix&&!gfs_var_set_extensive(R->w,coord&&!strcmp(coord,"1"))){gfs_vp_region_why=97;return 0;}}
+ return R->w!=NULL;
+}
+/* GEOMETRIC BLOCK (2026-12-05, MPI stage 1c): the slots of a block chosen by position only, without the adjacency of a
+ * whole-mesh geometry (which a rank does not have). Own cells (seeds) = cells in the rectangle [lo,hi) of the periodic
+ * box; material = cells whose nearest image lies within dm of the rectangle (maximum norm); exterior slots = every
+ * other image within ds of the bounding box of the material positions: images of material cells are alias slots, the
+ * rest prescribed samples. gfs_vp_block_depth certifies afterwards, on the geometry the block operator built, how
+ * many rings separate the own cells from the nearest cell with a face to a prescribed sample. */
+static int gfs_vp_block_build_geom(GfsVpRegion*R,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*x,
+ const double lo[2],const double hi[2],double dm,double ds,double h){
+ memset(R,0,sizeof(*R));R->h=h;
+ R->slot=malloc((size_t)n*sizeof(int));signed char*sh=malloc((size_t)2*n);
+ if(!R->slot||!sh){free(sh);gfs_vp_region_why=1;return 0;}
+ double bmin[2]={HUGE_VAL,HUGE_VAL},bmax[2]={-HUGE_VAL,-HUGE_VAL};
+ for(int pass=0;pass<2;pass++)for(int i=0;i<n;i++){      /* pass 0: own cells, pass 1: the material band */
+  if(pass==0)R->slot[i]=-1;else if(R->slot[i]>=0)continue;
+  double best=HUGE_VAL;int bs[2]={0,0};
+  for(int sx=-1;sx<=1;sx++)for(int sy=-1;sy<=1;sy++){
+   const double px=x[i].x[0]+sx*c->L[0],py=x[i].x[1]+sy*c->L[1];
+   const double dx=fmax(fmax(lo[0]-px,px-hi[0]),0),dy=fmax(fmax(lo[1]-py,py-hi[1]),0),d=(px>=lo[0]&&px<hi[0]&&py>=lo[1]&&py<hi[1])?-1:fmax(dx,dy);
+   if(d<best){best=d;bs[0]=sx;bs[1]=sy;}
+  }
+  if(pass==0?best>=0:best>dm)continue;
+  R->slot[i]=gfs_vp_region_push(R,i,pass,-1,bs[0]*c->L[0],bs[1]*c->L[1]);if(R->slot[i]<0){free(sh);gfs_vp_region_why=2;return 0;}
+  sh[2*i]=(signed char)bs[0];sh[2*i+1]=(signed char)bs[1];
+  for(int d=0;d<2;d++){const double p=x[i].x[d]+bs[d]*c->L[d];bmin[d]=fmin(bmin[d],p);bmax[d]=fmax(bmax[d],p);}
+ }
+ R->nr=R->nt;
+ if(R->nr<2){free(sh);gfs_vp_region_why=3;return 0;}
+ for(int i=0;i<n;i++)for(int sx=-1;sx<=1;sx++)for(int sy=-1;sy<=1;sy++){
+  if(R->slot[i]>=0&&sh[2*i]==sx&&sh[2*i+1]==sy)continue;
+  const double px=x[i].x[0]+sx*c->L[0],py=x[i].x[1]+sy*c->L[1];
+  if(px<bmin[0]-ds||px>bmax[0]+ds||py<bmin[1]-ds||py>bmax[1]+ds)continue;
+  if(gfs_vp_region_push(R,i,2,R->slot[i],sx*c->L[0],sy*c->L[1])<0){free(sh);gfs_vp_region_why=11;return 0;}
+ }
+ free(sh);
+ return gfs_vp_region_finish(R,c,h);
+}
+/* rings between the own cells (depth 0) of an evaluated block and the nearest material cell that has a face to a
+ * prescribed sample (or a wall); -1 on failure. Uses the geometry of the block operator. */
+static int gfs_vp_block_depth(const GfsVpRegion*R){
+ const int nr=R->nr;int*de=malloc((size_t)nr*sizeof(int)),*queue=malloc((size_t)nr*sizeof(int));if(!de||!queue){free(de);free(queue);return -1;}
+ int fj[64];double fr[64][2];long nq=0;
+ for(int q=0;q<nr;q++){de[q]=-1;const int nf=gfs_var_neighbors(R->w,q,64,fj,fr);if(nf<0||nf>64){free(de);free(queue);return -1;}
+  for(int k=0;k<nf;k++){const int j=fj[k];if(j<0||(j>=nr&&R->alias[j]<0)){de[q]=0;queue[nq++]=q;break;}}}
+ for(long t=0;t<nq;t++){const int q=queue[t];const int nf=gfs_var_neighbors(R->w,q,64,fj,fr);
+  for(int k=0;k<nf&&k<64;k++){int j=fj[k];if(j>=nr)j=R->alias[j];if(j>=0&&j<nr&&de[j]<0){de[j]=de[q]+1;queue[nq++]=j;}}}
+ int best=INT_MAX;for(int q=0;q<nr;q++)if(R->depth[q]==0)best=de[q]<0?best:(de[q]<best?de[q]:best);
+ free(de);free(queue);return best;
+}
+/* seed[i]!=0 marks the seed cells; x = positions of the state the geometry of wg was built for */
 static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,const GfsVarPressureConfig*c,int n,
  const GfsVarPressureState*x,const unsigned char*seed,int rings,double h){
  memset(R,0,sizeof(*R));R->h=h;
@@ -146,21 +212,7 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
  free(first);free(next);
  /* the clip by the solid works on absolute positions: no slot that is a periodic image may belong to a cell at the solid */
  if(gfs_vp_region_solid)for(int q=0;q<R->nt;q++)if((R->off[q][0]!=0||R->off[q][1]!=0)&&fabs(x[R->cell[q]].x[0]-2.5)<1&&fabs(x[R->cell[q]].x[1]-2.)<1){gfs_vp_region_why=13;return 0;}
- R->sites=malloc((size_t)R->nt*sizeof(*R->sites));R->s=malloc((size_t)R->nr*sizeof(*R->s));R->r=malloc((size_t)R->nr*sizeof(*R->r));
- if(!R->sites||!R->s||!R->r||R->nr<2||R->nt<=R->nr){gfs_vp_region_why=12;return 0;}
- GfsVarPressureConfig cr=*c;cr.n=R->nr;cr.bc[0]=cr.bc[1]=2;cr.gravity[0]=cr.gravity[1]=0;
- cr.L[0]=cr.L[1]=h*sqrt((double)R->nr);
- R->re=gfs_vp_region_re;
- {extern int gfs_var_pressure_create_inviscid;gfs_var_pressure_create_inviscid=R->re?2:1;R->w=gfs_var_pressure_create(&cr);gfs_var_pressure_create_inviscid=0;}
- if(!R->w)gfs_vp_region_why=99;
- /* FIX 2026-11-30: the patch workspace takes the energy variable of the whole-mesh workspace (the runner sets it from
-  * LAG_VAR_EXTENSIVE_ENERGY after the creation). Without this a patch evaluation computed the pressure from the
-  * entropy of the last whole-mesh evaluation instead of the thermal energy handed to it, so the heating of the ticks
-  * between two whole evaluations (shocks, slip) did not reach the pressure until the macro step ended. */
- {extern int gfs_var_set_extensive(GfsVarPressureWorkspace*,int);const char*coord=getenv("LAG_VAR_EXTENSIVE_ENERGY");
-  static int nofix=-1;if(nofix<0){const char*e=getenv("GFS_VAR_REGION_ENTROPY_BUG");nofix=e&&!strcmp(e,"1");}      /* =1 reproduces the runs before the fix */
-  if(R->w&&!nofix&&!gfs_var_set_extensive(R->w,coord&&!strcmp(coord,"1"))){gfs_vp_region_why=97;return 0;}}
- return R->w!=NULL;
+ return gfs_vp_region_finish(R,c,h);
 }
 /* evaluate the patch for the global state cur (positions wrapped in the box); rates of the material slots in R->r */
 static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,GfsVarPressureState*cur,double horizon){
@@ -243,6 +295,7 @@ static void gfs_vp_block_test(const GfsVarPressureWorkspace*wg,const GfsVarPress
  static long calls=0;if(calls++%50)return;
  int bx=1,by=1;if(sscanf(e,"%dx%d",&bx,&by)<2){bx=1;by=atoi(e);}if(bx<1||by<1||bx*by<2)return;
  const char*er=getenv("GFS_VAR_BLOCK_TEST_RINGS");const int rings=er&&atoi(er)>0?atoi(er):12;
+ const char*eg=getenv("GFS_VAR_BLOCK_TEST_GEOM");const double gf=eg?atof(eg):0;      /* >0: blocks by position, band = gf * rings * mean spacing */
  unsigned char*seed=malloc((size_t)n);GfsVarPressureState*cur=malloc((size_t)n*sizeof(*cur));
  double*dye=malloc((size_t)n*sizeof(double)),*dr0=malloc((size_t)n*sizeof(double)),*dr1=malloc((size_t)n*sizeof(double));
  if(!seed||!cur||!dye||!dr0||!dr1){free(seed);free(cur);free(dye);free(dr0);free(dr1);return;}
@@ -254,7 +307,9 @@ static void gfs_vp_block_test(const GfsVarPressureWorkspace*wg,const GfsVarPress
   int own=0;
   for(int i=0;i<n;i++){int ix=(int)floor(b[i].x[0]/c->L[0]*bx),iy=(int)floor(b[i].x[1]/c->L[1]*by);ix=ix<0?0:ix>=bx?bx-1:ix;iy=iy<0?0:iy>=by?by-1:iy;seed[i]=(unsigned char)(ix+bx*iy==k);own+=seed[i];}
   GfsVpRegion R;const double t0=omp_get_wtime();
-  gfs_vp_region_re=re;gfs_vp_region_dye=dye;const int built=gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
+  const double lo[2]={(k%bx)*c->L[0]/bx,(k/bx)*c->L[1]/by},hi[2]={(k%bx+1)*c->L[0]/bx,(k/bx+1)*c->L[1]/by};
+  gfs_vp_region_re=re;gfs_vp_region_dye=dye;
+  const int built=gf>0?gfs_vp_block_build_geom(&R,c,n,b,lo,hi,gf*rings*h,gf*3*h,h):gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
   const double t1=omp_get_wtime();
   if(!built){fprintf(stderr,"[BLOCK_TEST] block %d own %d: build failed (why %d)\n",k,own,gfs_vp_region_why);gfs_vp_region_free(&R);fails++;continue;}
   memcpy(cur,b,(size_t)n*sizeof(*cur));
@@ -267,6 +322,7 @@ static void gfs_vp_block_test(const GfsVarPressureWorkspace*wg,const GfsVarPress
     dv=fmax(dv,fabs(R.r[q].Vdot-r0[i].Vdot));dk=fmax(dk,fabs(R.r[q].Kdot-r0[i].Kdot));dh=fmax(dh,fabs(R.r[q].heat-r0[i].heat));
     if(rd)dd=fmax(dd,fabs(dr1[q]-dr0[i]));}}
   else fails++;
+  if(gf>0)fprintf(stderr,"[BLOCK_TEST] block %d rings from the own cells to the open edge: %d\n",k,ok?gfs_vp_block_depth(&R):-1);
   fprintf(stderr,"[BLOCK_TEST] block %d own %d material %d slots %d build %.4g s evaluate %.4g s ok %d failure %d | dF %.2e dWdot %.2e dVdot %.2e dKdot %.2e dheat %.2e ddye %.2e (of the whole-mesh maxima)\n",
    k,own,R.nr,R.nt,t1-t0,t2-t1,ok,R.audit.failure,fs>0?df/fs:0,ws>0?dw/ws:0,vs>0?dv/vs:0,ks>0?dk/ks:0,hs>0?dh/hs:0,ds>0?dd/ds:0);
   tb+=t1-t0;te+=t2-t1;slots+=R.nt;mats+=R.nr;DF=fmax(DF,df);DW=fmax(DW,dw);DV=fmax(DV,dv);DK=fmax(DK,dk);DH=fmax(DH,dh);DD=fmax(DD,dd);
