@@ -29,10 +29,13 @@
  * STRESS LIMIT OF A THIN CELL (2026-12-05, same rule for the viscosity). A cell that is thin in one direction (all its
  * neighbours in that direction are close: a pair at the wall, a pair of the stagnation streamline) has a viscous rate
  * ~ nu / d^2 that a step cannot carry (bound 2e-5 at t = 4.7). The stress of a cell is multiplied by
- * phi_i = min(1, x1 / (h M_i)), x1 = 1/4, M_i = the largest row contribution of that stress (its own cell or a
+ * phi_i = min(1, x1 / (h M_i)), x1 = 1, M_i = the largest row contribution of that stress (its own cell or a
  * neighbour). Force = exact transpose of the gradient applied to the limited stress and Q_i = V_i phi_i tau_i : G_i,
  * so sum (v.F + Q) = external power and Q >= 0 hold exactly as before. Cells with phi = 1 are untouched. The
  * contributions of limited stresses are left out of the explicit bound (each adds at most x1 to h x row sum).
+ * Level x1 (GFS_VAR_STRESS_LIMIT_X): with 1/4 the viscous drag of the Re 20 cylinder fell by 15 % when the limit was
+ * switched on (Cd viscous 1.30 -> 1.04-1.09); with 1 and with 4 it stays (1.25-1.28 and 1.18-1.27 over t = 4-4.5), and
+ * 1 is as fast as 1/4 (same macro step, 8 ticks) with fewer rejected steps. Default 1 since v197.
  * LOCAL TICKS (2026-12-04). A patch of the local ticks is the same open system (prescribed samples around it, wall
  * faces of the solid), so the patch operator evaluates this routine too and the viscous force of a ticked cell is
  * integrated with its ticks. Its explicit diffusion bound is a bound of the cell (thin cells: ~ d^2 / nu), which
@@ -51,6 +54,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
  const double chi=prandtl>0?w->c.gamma*nu/prandtl:nu,g1=w->c.gamma-1;
  static int cimp=-1;if(cimp<0){const char*e=getenv("GFS_VAR_CONDUCTION_IMPLICIT");cimp=!(e&&!strcmp(e,"0"));}
  const double hz=cimp?vp_diff_h:0,x0=.5;
+ static double x1=-1;if(x1<0){const char*e=getenv("GFS_VAR_STRESS_LIMIT_X");x1=e?atof(e):1;if(!(x1>0))x1=1;}      /* level of the stress limit; default 1 (see the header) */
  if(noslip<0){const char*e=getenv("GFS_VAR_WALL_NOSLIP");noslip=e&&!strcmp(e,"1");e=getenv("GFS_VAR_WALL_FORCE");report=e?atoi(e):0;}
  long double ext=0,fw[4]={0,0,0,0};int bad=0;
  memset(w->visc,0,(size_t)n*sizeof(*w->visc));
@@ -97,7 +101,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
    const double z=f->area/f->distance;
    M=fmax(M,2*nu*s[i].m/s[ja].m*Si[i]*z*hypot(b[0]*f->r[0]+b[1]*f->r[1],b[1]*f->r[0]+b[2]*f->r[1]));
   }
-  phi[i]=(hz>0&&hz*M>.25)?.25/(hz*M):1;
+  phi[i]=(hz>0&&hz*M>x1)?x1/(hz*M):1;
   if(phi[i]<1){b[3]*=phi[i];b[4]*=phi[i];b[5]*=phi[i];b[6]*=phi[i];}
   r[i].heat+=b[6];
   for(int k=0;k<g->faces;k++){

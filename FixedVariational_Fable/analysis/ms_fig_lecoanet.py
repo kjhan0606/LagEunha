@@ -28,7 +28,7 @@ def density_maps():
     rd = lambda p: (FL/p).read_text().strip()
     exp = lambda path: [g for p in path.split(',') for g in sorted(glob.glob(str(ROOT/p) if not p.startswith('/') else p))]
     cols = {'D4096': ('ref', None), 'A512': ('athena', 'external/athena_runs/A512_d1'), 'A256': ('athena', 'external/athena_runs/A256_d1'),
-            'DV256': ('ours', 'runs/kg_kh256_re1e5_t*,runs/he_kh256_re1e5_t*'), 'DR256': ('ours', rd('dr256_dirs.txt')),
+            'DV256': ('ours', 'runs/lec_d1_n256r_t*'), 'DR256': ('ours', rd('dr256_dirs.txt')),
             'DV128': ('ours', 'runs/khre128_v174_t*'), 'DR128': ('ours', rd('dr128_dirs.txt'))}
     out = {}
     for lab, (kind, path) in cols.items():
