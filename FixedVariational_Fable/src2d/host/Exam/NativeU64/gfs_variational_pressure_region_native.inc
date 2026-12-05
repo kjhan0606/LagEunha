@@ -123,8 +123,8 @@ static int gfs_vp_region_finish(GfsVpRegion*R,const GfsVarPressureConfig*c,doubl
  * other image within ds of the bounding box of the material positions: images of material cells are alias slots, the
  * rest prescribed samples. gfs_vp_block_depth certifies afterwards, on the geometry the block operator built, how
  * many rings separate the own cells from the nearest cell with a face to a prescribed sample. */
-static int gfs_vp_block_build_geom(GfsVpRegion*R,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*x,
- const double lo[2],const double hi[2],double dm,double ds,double h){
+static int gfs_vp_block_build_geom(GfsVpRegion*R,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*x,const unsigned char*seed,
+ const double lo[2],const double hi[2],double dm,double ds,double h){      /* seed != NULL: the own cells are the marked ones (every cell owned once) */
  memset(R,0,sizeof(*R));R->h=h;
  R->slot=malloc((size_t)n*sizeof(int));signed char*sh=malloc((size_t)2*n);
  if(!R->slot||!sh){free(sh);gfs_vp_region_why=1;return 0;}
@@ -132,6 +132,7 @@ static int gfs_vp_block_build_geom(GfsVpRegion*R,const GfsVarPressureConfig*c,in
  for(int pass=0;pass<2;pass++)for(int i=0;i<n;i++){      /* pass 0: own cells, pass 1: the material band */
   if(pass==0)R->slot[i]=-1;else if(R->slot[i]>=0)continue;
   double best=HUGE_VAL;int bs[2]={0,0};
+  if(pass==0&&seed){if(!seed[i])continue;best=-1;}else
   for(int sx=-1;sx<=1;sx++)for(int sy=-1;sy<=1;sy++){
    const double px=x[i].x[0]+sx*c->L[0],py=x[i].x[1]+sy*c->L[1];
    const double dx=fmax(fmax(lo[0]-px,px-hi[0]),0),dy=fmax(fmax(lo[1]-py,py-hi[1]),0),d=(px>=lo[0]&&px<hi[0]&&py>=lo[1]&&py<hi[1])?-1:fmax(dx,dy);
@@ -225,12 +226,12 @@ static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,Gfs
   R->sites[q]=t;
  }
  for(int q=0;q<R->nr;q++)R->s[q]=R->sites[q];
- if(!gfs_var_pressure_region(R->w,R->nt,R->sites,R->alias,R->h))return 0;
+ if(!gfs_var_pressure_region(R->w,R->nt,R->sites,R->alias,R->h)){gfs_vp_region_why=21;return 0;}
  gfs_var_pressure_region_solid(R->w,gfs_vp_region_solid);
  gfs_var_face_horizon(R->w,horizon);
  if(R->re){double*dd=gfs_vp_region_dye?malloc((size_t)R->nr*sizeof(double)):NULL;if(!dd)return 0;
   for(int q=0;q<R->nr;q++)dd[q]=gfs_vp_region_dye[R->cell[q]];
-  const int okd=gfs_var_pressure_set_dye(R->w,dd);free(dd);if(!okd)return 0;}
+  const int okd=gfs_var_pressure_set_dye(R->w,dd);free(dd);if(!okd){gfs_vp_region_why=22;return 0;}}
  const int ok=gfs_var_pressure_evaluate(R->w,R->s,R->r,&R->audit);
  if(ok)for(int q=0;q<R->nr;q++){const int i=R->cell[q];const double x0=cur[i].x[0],x1=cur[i].x[1];cur[i]=R->s[q];cur[i].x[0]=x0;cur[i].x[1]=x1;}
  (void)c;
@@ -309,7 +310,7 @@ static void gfs_vp_block_test(const GfsVarPressureWorkspace*wg,const GfsVarPress
   GfsVpRegion R;const double t0=omp_get_wtime();
   const double lo[2]={(k%bx)*c->L[0]/bx,(k/bx)*c->L[1]/by},hi[2]={(k%bx+1)*c->L[0]/bx,(k/bx+1)*c->L[1]/by};
   gfs_vp_region_re=re;gfs_vp_region_dye=dye;
-  const int built=gf>0?gfs_vp_block_build_geom(&R,c,n,b,lo,hi,gf*rings*h,gf*3*h,h):gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
+  const int built=gf>0?gfs_vp_block_build_geom(&R,c,n,b,seed,lo,hi,gf*rings*h,gf*3*h,h):gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
   const double t1=omp_get_wtime();
   if(!built){fprintf(stderr,"[BLOCK_TEST] block %d own %d: build failed (why %d)\n",k,own,gfs_vp_region_why);gfs_vp_region_free(&R);fails++;continue;}
   memcpy(cur,b,(size_t)n*sizeof(*cur));

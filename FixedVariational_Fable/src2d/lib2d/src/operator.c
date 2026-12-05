@@ -79,6 +79,7 @@ struct GfsVarPressureWorkspace {
  int cylinder,nt; GfsVarPressureState *sites; int *alias;
  int noclip;   /* region mode: exterior samples without the solid body (patch of a larger mesh) */
  int region_solid;   /* region mode of a mesh with the solid body: the cells of the patch are clipped by it as in the whole mesh */
+ long *adj_off;int *adj_j;double (*adj_r)[2];   /* face lists imported from an evaluation done elsewhere (vp_import.inc); used instead of mesh.geometry by gfs_var_neighbors / gfs_var_level_limit */
  VpCylinderGrid cylinder_grid; void *box_gpu;
  GfsVarPressureBoundaryAudit boundary;
  double (*velocity_gradient)[3][3];
@@ -392,6 +393,7 @@ void gfs_var_pressure_destroy(GfsVarPressureWorkspace*w){
  free(w->visc);free(w->dye);free(w->dye_rate);free(w->velocity_gradient);free(w->slip_m);free(w->slip_p);free(w->slip_E);free(w->nearest_x);free(w->row);free(w->column);free(w->coefficient);free(w->jac_diagonal);
  if(w->motion_neighbors){for(int i=0;i<w->c.n;i++)free(w->motion_neighbors[i].edges);free(w->motion_neighbors);}
  free(w->sites);free(w->alias);vp_cylinder_grid_free(&w->cylinder_grid);
+ free(w->adj_off);free(w->adj_j);free(w->adj_r);
  free(w->trow);free(w->tcol);free(w->tcoef);free(w->ns_mem);
 #ifdef GFS_VAR_PRESSURE_CUDA
  gfs_vp_cuda_destroy(w->gpu);gfs_vp_box_cuda_destroy(w->box_gpu);
@@ -787,3 +789,5 @@ int gfs_var_slip_apply(GfsVarPressureWorkspace*w,GfsVarPressureState*out,double 
  if(getenv("GFS_VAR_FACE_AUDIT"))fprintf(stderr,"[slip flux] h=%.6g swept_volume=%.6g ok=%d\n",h,h*w->slip_volume,!bad);
  w->slip_active=0;return !bad;
 }
+
+#include "vp_import.inc"

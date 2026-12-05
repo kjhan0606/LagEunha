@@ -40,6 +40,11 @@ int gfs_var_pressure_region(GfsVarPressureWorkspace*w,int nt,const GfsVarPressur
 void gfs_var_pressure_region_solid(GfsVarPressureWorkspace*w,int on){if(w)w->region_solid=on!=0;}
 /* faces of cell i of the last geometry: neighbour index (<0 wall, >=n exterior slot) and separation vector */
 int gfs_var_neighbors(const GfsVarPressureWorkspace*w,int i,int cap,int*j,double(*r)[2]){
+ if(w&&w->adj_off&&i>=0&&i<w->c.n){      /* imported face lists (vp_import.inc) */
+  const long o=w->adj_off[i];const int nf=(int)(w->adj_off[i+1]-o);
+  for(int k=0;k<nf&&k<cap;k++){j[k]=w->adj_j[o+k];r[k][0]=w->adj_r[o+k][0];r[k][1]=w->adj_r[o+k][1];}
+  return nf;
+ }
  if(!w||!w->mesh.geometry||i<0||i>=w->c.n)return -1;
  const GfsFvGeometry*g=w->mesh.geometry+i;
  for(int k=0;k<g->faces&&k<cap;k++){j[k]=g->face[k].mirror&&g->face[k].j==i?-1:g->face[k].j;r[k][0]=g->face[k].r[0];r[k][1]=g->face[k].r[1];}

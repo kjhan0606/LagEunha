@@ -206,6 +206,17 @@ int gfs_var_level_limit(const GfsVarPressureWorkspace*w,int*level){
  /* level_i = max_j (level_j - graph distance): the least fixed point above the input, reached by any sweep order.
   * 2026-12-02: Jacobi sweeps in parallel (the serial Gauss-Seidel sweeps of v161 reach the same integers). */
  int*next=malloc((size_t)(n>0?n:1)*sizeof(int));
+ if(w->adj_off){      /* imported face lists (vp_import.inc): the same fixed point */
+  if(!next)return 0;
+  for(int pass=0,changed=1;changed&&pass<4096;pass++){changed=0;
+   #pragma omp parallel for schedule(static) reduction(|:changed) if(n>2048)
+   for(int i=0;i<n;i++){int l=level[i];
+    for(long q=w->adj_off[i];q<w->adj_off[i+1];q++){const int j=w->adj_j[q];if(j<0||j>=n)continue;if(l<level[j]-1)l=level[j]-1;}
+    next[i]=l;if(l!=level[i])changed=1;}
+   memcpy(level,next,(size_t)n*sizeof(int));
+  }
+  free(next);return 1;
+ }
  if(!next){
   for(int pass=0,changed=1;changed&&pass<64;pass++){changed=0;
    for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;for(int k=0;k<g->faces;k++){const int j=g->face[k].j;if(j<0||j>=n)continue;if(level[i]<level[j]-1){level[i]=level[j]-1;changed=1;}}}}

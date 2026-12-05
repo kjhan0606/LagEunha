@@ -158,6 +158,7 @@ extern int gfs_var_cell_bounds(const GfsVarPressureWorkspace*,double*);
 extern int gfs_var_level_limit(const GfsVarPressureWorkspace*,int*);
 extern int gfs_var_cell_signal(const GfsVarPressureWorkspace*,double*);
 #include "gfs_variational_pressure_region_native.inc"
+#include "gfs_variational_pressure_mpiblock.inc"
 /* Continuous ticks (GFS_VAR_BLOCK_CONTINUE, default on): the evaluation that closes the last tick of a macro step
  * (state predicted to the tick) also opens the first tick of the next one, exactly as it does between two ticks
  * inside a macro step; the corrected state is evaluated only when the step ends at a stop or output time. The
@@ -468,7 +469,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    if(scalar)for(int i=0;i<n;i++)dacc[i]+=wk*dprev[i];      /* passive scalar: rate held between whole evaluations */
   }else{
   if(scalar){for(int i=0;i<n;i++)dye_stage[i]=dye0[i]+(dacc[i]+.5*hf*dprev[i])/b[i].m;if(!gfs_var_pressure_set_dye(w,dye_stage)){ok=0;why=5;break;}}
-  if(!gfs_var_pressure_evaluate(w,cur,rk,ak)){ok=0;why=10+ak->failure;break;}
+  if(!gfs_vp_whole_evaluate(w,cur,rk,ak)){ok=0;why=10+ak->failure;break;}
   if(scalar){if(!gfs_var_pressure_get_dye_rate(w,dprev)){ok=0;why=5;break;}for(int i=0;i<n;i++)dacc[i]+=wk*dprev[i];}
   }
   ticks++;
@@ -644,6 +645,8 @@ static double gfs_variational_pressure_native(SimParameters*s){
   * allows up to 0.5 (Courant 0.25, half the linear limit) for tests through GFS_VAR_PRESSURE_CFL. */
  if(!(c.cfl>0&&c.cfl<=.5)||(!rt&&(c.gravity[0]!=0||c.gravity[1]!=0)))MPI_Abort(MPI_COMM(s),99);
  const int root=gfs_material_mpi_rank()<=0;
+ gfs_vp_mb_c=&c;gfs_vp_mb_n=n;gfs_vp_mb_scalar=scalar;
+ if(gfs_vp_mb_on()&&(cylinder||rt||sedov||gresho||c.gravity[0]!=0||c.gravity[1]!=0)){fprintf(stderr,"[MPI_BLOCKS] only the periodic box is supported\n");MPI_Abort(MPI_COMM(s),99);}
  GfsVarPressureState*b=calloc(n,sizeof(*b)),*a=calloc(n,sizeof(*a)),*out=calloc(n,sizeof(*out));
  GfsVarPressureRate*r0=calloc(n,sizeof(*r0)),*r1=calloc(n,sizeof(*r1)),*rend=calloc(n,sizeof(*rend));
  if(!b||!a||!out||!r0||!r1||!rend)MPI_Abort(MPI_COMM(s),99);
@@ -714,7 +717,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
    if(!fs_hit&&fs_carry&&fs_n==n)fs_stale=1;
    fs_n=0;
   }
-  int base_ok=fs_hit||((!cylinder||gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))&&gfs_var_pressure_evaluate(w,b,r0,audit));
+  int base_ok=fs_hit||((!cylinder||gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))&&gfs_vp_whole_evaluate(w,b,r0,audit));
   /* GFS_VAR_DUMP_RATES=<file> (DIAGNOSTIC, frozen-state audit): write id x y vx vy m V U W Vdot Wdot fx fy heat of every cell
    * at the first evaluation, then stop */
   {const char*dr=getenv("GFS_VAR_DUMP_RATES");if(dr&&(base_ok||audit[0].failure==12)){      /* failure 12 = power identity, expected with GFS_VAR_EXACT_GRAD (gradients not from the fit) */FILE*fo=fopen(dr,"w");
@@ -797,7 +800,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
      }
      fs_carry=lazy;
      if(ok&&cylinder)ok=gfs_vp_cylinder_boundary(s,w,out,gfs_rk4_context_time+H);
-     if(ok&&!lazy)ok=gfs_var_pressure_evaluate(w,out,rend,audit+2);
+     if(ok&&!lazy)ok=gfs_vp_whole_evaluate(w,out,rend,audit+2);
      if(ok&&vp>0){
       extern double gfs_var_volume_projection(GfsVarPressureWorkspace*,GfsVarPressureState*,const double*,const unsigned char*,int);
       gfs_var_volume_projection(w,out,t0,prescribed,vp);
@@ -812,11 +815,11 @@ static double gfs_variational_pressure_native(SimParameters*s){
      fprintf(stderr,"[VAR_PRESSURE_RETRY] t=%.17g block step attempt=%d failures=%d,%d\n",gfs_rk4_context_time,attempt,audit[1].failure,audit[2].failure);
      if(scalar && !gfs_var_pressure_set_dye(w,dye_initial))break;
      if(cylinder&&!gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))break;
-     if(!gfs_var_pressure_evaluate(w,b,r0,audit))break;
+     if(!gfs_vp_whole_evaluate(w,b,r0,audit))break;
      if(cylinder)gfs_var_pressure_boundary_audit(w,boundary);
      if(has_gravity)gfs_var_gravity_force(w,grav0);
     }
-   }else
+   }else if(gfs_vp_mb_on()){fprintf(stderr,"[MPI_BLOCKS] only the local-tick runner (GFS_VAR_BLOCK_KDK) is supported\n");MPI_Abort(MPI_COMM(s),99);}else
    for(attempt=0;attempt<16;attempt++){
     if(!(h>0)||gfs_rk4_context_time+h==gfs_rk4_context_time)break;
     if(h!=face_h){
@@ -985,6 +988,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
   free(vmrate);free(vtarget);free(vstrain);
   if(!reuse){gfs_var_pressure_destroy(saved);saved=NULL;}
  }
+ if(gfs_vp_mb_on()){if(root)gfs_vp_mb_end();else gfs_vp_mb_serve();}
  gfs_material_mpi_bcast(&success,sizeof(success));gfs_material_mpi_bcast(&h,sizeof(h));
  if(!success){
   if(root)gfs_rk4_failure_snapshot(s,p,n,"variational_pressure_stop",0,GAS_dtold(s));

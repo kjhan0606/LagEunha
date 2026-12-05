@@ -38,6 +38,7 @@ def main():
                    "place and libiomp5 (KMP_AFFINITY=disabled) workers inherit that single core")
     p.add_argument('--dump-dt')
     p.add_argument('--nice', type=int, default=5)
+    p.add_argument('--ranks', type=int, default=1, help='MPI ranks (mpirun -np); OMP_NUM_THREADS is then threads per rank')
     p.add_argument('--set', action='append', default=[], metavar='KEY=VAL')
     a = p.parse_args()
 
@@ -92,7 +93,8 @@ def main():
         {k: v for k, v in sorted(env.items())
          if k.startswith(('GFS_', 'LAG_', 'EUNHA_', 'HYDRO_', 'OMP_', 'MKL_', 'LD_PRELOAD', 'SEDOV_'))},
         indent=2)+'\n')
-    cmd = ['nice', '-n', str(a.nice), 'taskset', '-c', a.cores, str(a.exe.resolve(strict=True)), 'params.dat', str(index)]
+    mpi = ['/opt/ohpc/pub/intel/oneapi/mpi/2021.17/bin/mpirun', '-np', str(a.ranks)] if a.ranks > 1 else []
+    cmd = ['nice', '-n', str(a.nice), 'taskset', '-c', a.cores, *mpi, str(a.exe.resolve(strict=True)), 'params.dat', str(index)]
     (out/'launch.json').write_text(json.dumps(dict(cmd=cmd, ic=str(a.ic), t0=t0, tstop=a.tstop), indent=2)+'\n')
     with (out/'log').open('x') as log:
         rc = subprocess.run(cmd, cwd=out, env=env, stdout=log, stderr=log).returncode
