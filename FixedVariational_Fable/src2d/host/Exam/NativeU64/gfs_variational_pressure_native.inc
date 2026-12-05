@@ -10,6 +10,10 @@
  * to (x,v,K) instead has its ordinary, measured second-order energy error.
  * No energy repair, weight inertia, mass exchange, or Riemann call is used. */
 void gfs_var_face_horizon(GfsVarPressureWorkspace*,double);
+void gfs_var_diffusion_horizon(double);
+/* step over which the diffusive rates of a whole-mesh evaluation are applied at most (2026-12-05): twice the last macro
+ * step; the next macro step is limited to it. 0 until the first block step has ended. */
+static double gfs_vp_dh_macro=0;
 #include "../gfs_variational_energy_stage.h"
 int gfs_var_set_extensive(GfsVarPressureWorkspace*,int);
 #include "../gfs_material_diffusion.h"
@@ -227,6 +231,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   H=ldexp(hb,Lreq);if(cap>0)H=fmin(H,cap);if(gfs_rk4_step_ceiling>0)H=fmin(H,gfs_rk4_step_ceiling);
   /* physics that only the whole-mesh operator has (viscosity) is held over the macro step: its bound limits H */
   {extern double gfs_var_slow_bound(void);const double sb=gfs_var_slow_bound()*shrink;if(sb>0&&H>sb)H=sb;}
+  if(gfs_vp_dh_macro>0&&H>gfs_vp_dh_macro)H=gfs_vp_dh_macro;      /* the rates r0 hold a conductance limit for this step at most */
   while(Lmax<Lreq&&ldexp(H,-Lmax)>hb)Lmax++;
   if(ldexp(H,-Lmax)>hb)H=ldexp(hb,Lmax);
   N=1<<Lmax;
@@ -309,7 +314,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
      const int cs=gfs_vp_carry_on&&gfs_vp_carry_n==n&&gfs_vp_carry_state&&gfs_vp_carry_state_n==n;
      if(slow&&slow_on)memcpy(out,cs?gfs_vp_carry_state:b,(size_t)n*sizeof(*out));
      if(slow&&!slow_on){      /* same physics in both operators: the slow part is not evaluated (zero) */
-     }else if(slow&&gfs_vp_region_evaluate(&R,c,out,hf)){
+     }else if(slow&&(gfs_var_diffusion_horizon(gfs_vp_dh_macro),gfs_vp_region_evaluate(&R,c,out,hf))){
       for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
        const GfsVarPressureState*st=out+i;const GfsVarPressureRate*rp=R.r+q;
        const double fh[2]={r0[i].force[0]-(has_gravity?grav0[i][0]:0),r0[i].force[1]-(has_gravity?grav0[i][1]:0)};      /* hydrodynamic force of the whole mesh */
@@ -441,7 +446,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   gfs_vp_prescribe(n,skip,b,cur,k*hf);
   if(skip)for(int i=0;i<n;i++)if(skip[i]==1){Wp[i]+=hf*wdp[i];cur[i].W=Wp[i];cur[i].fraction=Wp[i];cur[i].fraction_valid=1;}
   gfs_var_face_horizon(w,hf);
-  const int sub=patch&&k<N;      /* patch tick: fresh rates for the inner cells of the patch only */
+  const int sub=patch&&k<N;
+  gfs_var_diffusion_horizon(sub?hf:2*H);      /* patch tick: the tick; whole mesh: the ceiling of the next macro step */      /* patch tick: fresh rates for the inner cells of the patch only */
   if(sub){
    if(!gfs_vp_region_evaluate(&R,c,cur,hf)){ok=0;why=100+R.audit.failure;break;}
    for(int q=0;q<R.nr;q++)if(!held[R.cell[q]])rk[R.cell[q]]=R.r[q];
@@ -488,7 +494,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   }
   if(patch&&slow_on&&k==N){      /* closing value of the slow part: whole - patch at the closing state */
    memcpy(out,cur,(size_t)n*sizeof(*out));
-   if(!gfs_vp_region_evaluate(&R,c,out,hf)){ok=0;why=100+R.audit.failure;break;}
+   if(!(gfs_var_diffusion_horizon(2*H),gfs_vp_region_evaluate(&R,c,out,hf))){ok=0;why=100+R.audit.failure;break;}
    gfs_var_cell_bounds_set(w,bound);
    for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
     const GfsVarPressureState*st=out+i;const GfsVarPressureRate*rp=R.r+q;
@@ -569,6 +575,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  }else fprintf(stderr,"[BLOCK_KDK_FAIL] t=%.9g H=%.6g ticks done %d of %d reason %d cell %d%s\n",gfs_rk4_context_time,H,ticks,N,why,bad,
    why==3?" (predicted thermal energy not positive)":why==4?" (final thermal energy not positive)":why>=10?" (operator failure code = reason-10)":"");
  if(!ok&&bad>=0)fprintf(stderr,"[BLOCK_KDK_FAIL] cell %d at (%.6g,%.6g) U %.6g -> %.6g\n",bad,cur[bad].x[0],cur[bad].x[1],b[bad].U,cur[bad].U);
+ if(ok)gfs_vp_dh_macro=2*H;
+ gfs_var_diffusion_horizon(gfs_vp_dh_macro);
  gfs_vp_region_free(&R);free(held);free(slow);
  #undef HELD
  free(bound);free(Ust);free(eprev);free(hi);free(vh);free(ah);free(lev);free(bg);free(pend);free(gacc);free(Wp);free(wdp);free(Wst);free(wfresh);
