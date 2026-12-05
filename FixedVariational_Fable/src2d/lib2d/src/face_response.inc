@@ -876,10 +876,10 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
  }
  if(w->re_diff>0){
   for(int i=0;i<n;i++)r[i].entropy_factor=1;
-  if(w->cylinder){if(!vp_physical_viscosity_open(w,s,r,a)){free(c);a->failure=13;return 0;}}
+  if(w->cylinder&&!w->dye){if(!vp_physical_viscosity_open(w,s,r,a)){free(c);a->failure=13;return 0;}}      /* w->dye: GFS_MATERIAL_REYNOLDS physics, also in a region (block evaluation) */
   else{
   if(!vp_physical_viscosity(w,s,r,a)){free(c);a->failure=13;return 0;}
-  if(!vp_re_scalar(w,s,r,a,NULL,NULL)){free(c);a->failure=14;return 0;}}
+  if(!vp_re_scalar(w,s,r,a,NULL,NULL)){free(c);a->failure=14;return 0;}vp_visc_external=0;}
  }else vp_visc_external=0;
  /* GFS_VAR_MESH_SPRING=beta0 (2026-12-04, user: a restoring force that removes the offset between the generator and
   * the centre of mass of its cell; approved as a switch, default off). The term of Hess & Springel (2010, eq. 33):

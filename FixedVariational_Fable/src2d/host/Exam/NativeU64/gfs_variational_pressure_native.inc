@@ -760,6 +760,8 @@ static double gfs_variational_pressure_native(SimParameters*s){
     }
     if(getenv("GFS_VAR_REGION_TEST")){double*bd=malloc((size_t)n*sizeof(double));
      if(bd&&gfs_var_cell_bounds(w,bd)){gfs_vp_region_test(w,&c,n,b,r0,bd);gfs_var_cell_bounds_set(w,bd);}free(bd);}
+    if(getenv("GFS_VAR_BLOCK_TEST")){double*bd=malloc((size_t)n*sizeof(double));
+     if(bd&&gfs_var_cell_bounds(w,bd)){gfs_vp_block_test(w,&c,n,b,r0);gfs_var_cell_bounds_set(w,bd);}free(bd);}
     for(attempt=0;attempt<10;attempt++){
      double H=0;
      gfs_vp_carry_on=fs_open&&attempt==0;

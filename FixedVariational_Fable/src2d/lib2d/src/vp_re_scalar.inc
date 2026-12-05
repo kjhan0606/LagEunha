@@ -23,6 +23,19 @@ static int vp_re_reverse_face(const GfsVarPressureWorkspace*w,const GfsVarPressu
  }
  return 0;
 }
+/* REGION MODE (2026-12-05, block evaluation). The slots of a region are material cells [0,n), images of material cells
+ * (alias) and prescribed samples. A cell with a face to a prescribed sample ("open") has no closed stencil: it takes
+ * no gradient and exchanges nothing; a face is exchanged when both its cells are closed. The rates are therefore those
+ * of the whole mesh for the cells whose neighbours are all closed (and, for the bounded dye, whose neighbours'
+ * neighbours are). The reverse face is found by the slot of the neighbour and the opposite separation vector (the box
+ * of a region is not the periodic box). */
+static int vp_re_reverse_region(const GfsVarPressureWorkspace*w,int i,int ja,const GfsFvNativeFace*f){
+ const int n=w->c.n;const GfsFvGeometry*g=w->mesh.geometry+ja;const double tol=1e-8*hypot(f->r[0],f->r[1]);
+ for(int k=0;k<g->faces;k++){const GfsFvNativeFace*b=g->face+k;
+  if(b->mirror||b->j<0||VP_JA(b->j)!=i)continue;
+  if(hypot(b->r[0]+f->r[0],b->r[1]+f->r[1])<=tol)return 1;}
+ return 0;
+}
 static int *vp_re_kix=NULL;   /* kept-face index of every slot during one call (2026-12-02) */
 /* PARALLEL FORM OF gfs_material_dye_fct (2026-12-05). The limiter of gfs_material_dye_fct.h ran serially (9 % of the
  * wall time of a 256^2 KH step on 16 threads). Same arithmetic, expression by expression: the face terms are computed
@@ -97,7 +110,8 @@ static int vp_dye_fct_par(int n,int nf,const int*pair,const GfsMaterialDiffFace*
 static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a,const double*lambda,const unsigned*period){
  if(!(w->re_diff>0))return 1;
- int n=w->c.n,ne=0,nf=0,ok=0,one_sided=0;double nu=w->re_diff;
+ int n=w->c.n,ne=0,nf=0,ok=0,one_sided=0;double nu=w->re_diff;const int reg=w->cylinder;
+ unsigned char*open=reg?calloc((size_t)n,1):NULL;if(reg&&!open)return 0;
  for(int i=0;i<n;i++)ne+=w->mesh.geometry[i].faces;
  double *mem=calloc((size_t)n*21,sizeof(double)),*mass=malloc((size_t)n*sizeof(double));
  GfsMaterialDiffFace*faces=malloc((size_t)ne*sizeof(*faces));
@@ -111,8 +125,10 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   double*b=mem+21*i;mass[i]=s[i].m;b[0]=s[i].v[0];b[1]=s[i].v[1];b[2]=s[i].P*s[i].V/s[i].m;b[3]=w->dye[i];
   if(!isfinite(b[3])||b[3]<-256*DBL_EPSILON||b[3]>1+256*DBL_EPSILON){bad=1;continue;}
   GfsFvGeometry*g=w->mesh.geometry+i;int cb=0;
+  if(reg){int op=0;for(int k=0;k<g->faces&&!op;k++){const GfsFvNativeFace*f=g->face+k;op=f->j<0||f->mirror||VP_JA(f->j)<0||VP_JA(f->j)==i;}
+   open[i]=(unsigned char)op;if(op)continue;}
   for(int k=0;k<g->faces;k++){
-   GfsFvNativeFace*f=g->face+k;int j=f->j;if(j<0||j>=n||j==i||f->mirror){cb=1;break;}
+   GfsFvNativeFace*f=g->face+k;int j=reg?VP_JA(f->j):f->j;if(j<0||j>=n||j==i||f->mirror){cb=1;break;}
    double x=f->r[0]+w->mesh.geometry[j].centroid[0]-g->centroid[0];
    double y=f->r[1]+w->mesh.geometry[j].centroid[1]-g->centroid[1];
    double d=hypot(x,y),weight=f->area/(d*d*d);
@@ -128,8 +144,9 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  #pragma omp parallel for schedule(static) if(n>2048)
  for(int i=0;i<n;i++){
   GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;
+  if(reg&&open[i])continue;
   for(int k=0;k<g->faces;k++){
-   GfsFvNativeFace*f=g->face+k;int j=f->j;double*c=mem+21*j;
+   GfsFvNativeFace*f=g->face+k;int j=reg?VP_JA(f->j):f->j;double*c=mem+21*j;
    double x=f->r[0]+w->mesh.geometry[j].centroid[0]-g->centroid[0];
    double y=f->r[1]+w->mesh.geometry[j].centroid[1]-g->centroid[1],d=hypot(x,y),weight=f->area/(d*d*d);
    double ax=weight*(b[4]*x+b[5]*y),ay=weight*(b[5]*x+b[6]*y);
@@ -141,16 +158,19 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   signed char*rev=malloc((size_t)ne+1);double*sc=malloc((size_t)2*ne*sizeof(double));
   if(!foff||!koff||!rev||!sc){free(foff);free(koff);free(rev);free(sc);goto done;}
   foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;
-  #pragma omp parallel for schedule(static) if(n>2048)
+  int nopen=0;
+  #pragma omp parallel for schedule(static) reduction(+:nopen) if(n>2048)
   for(int i=0;i<n;i++){
    GfsFvGeometry*g=w->mesh.geometry+i;int kept=0;
    for(int k=0;k<g->faces;k++){
-    GfsFvNativeFace*f=g->face+k;int j=f->j;
-    int reverse=vp_re_reverse_face(w,s,i,f);
+    GfsFvNativeFace*f=g->face+k;int j=reg?(open[i]?-1:VP_JA(f->j)):f->j;
+    if(reg&&(j<0||open[j])){rev[foff[i]+k]=-1;nopen++;continue;}      /* a face that cannot be closed */
+    int reverse=reg?vp_re_reverse_region(w,i,j,f):vp_re_reverse_face(w,s,i,f);
     rev[foff[i]+k]=(i>=j&&reverse)?-1:reverse;if(rev[foff[i]+k]>=0)kept++;
    }
    koff[i+1]=kept;
   }
+  ne-=nopen;
   koff[0]=0;for(int i=0;i<n;i++)koff[i+1]+=koff[i];
   nf=koff[n];
   if(nf>ne){free(foff);free(koff);free(rev);free(sc);goto done;}
@@ -159,7 +179,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
    GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;int q0=koff[i];
    for(int k=0;k<g->faces;k++){
     if(rev[foff[i]+k]<0)continue;
-    GfsFvNativeFace*f=g->face+k;int j=f->j;
+    GfsFvNativeFace*f=g->face+k;int j=reg?VP_JA(f->j):f->j;
     GfsMaterialDiffFace*v=faces+q0;double*c=mem+21*j;
     memset(v,0,sizeof(*v));pair[2*q0]=i;pair[2*q0+1]=j;
     v->area=f->area;v->rho[0]=s[i].m/s[i].V;v->rho[1]=s[j].m/s[j].V;
@@ -178,7 +198,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
     q0++;
    }
   }
-  int*kix=(!bad&&vp_inc_ok&&vp_inc_n==n)?malloc((size_t)(foff[n]+1)*sizeof(int)):NULL;
+  int*kix=(!bad&&!reg&&vp_inc_ok&&vp_inc_n==n)?malloc((size_t)(foff[n]+1)*sizeof(int)):NULL;
   if(kix){   /* per-cell gather in the serial order of the slots (incidence lists of face_response.inc) */
    #pragma omp parallel for schedule(static)
    for(int i=0;i<n;i++){int q0=koff[i];const GfsFvGeometry*g=w->mesh.geometry+i;
@@ -199,7 +219,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
    GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;int q0=koff[i];
    for(int k=0;k<g->faces;k++){
     const int rv=rev[foff[i]+k];if(rv<0)continue;
-    GfsFvNativeFace*f=g->face+k;int j=f->j;double*c=mem+21*j;
+    GfsFvNativeFace*f=g->face+k;int j=reg?VP_JA(f->j):f->j;double*c=mem+21*j;
     if(!rv){one_sided++;b[20]+=f->area;mem[21*j+20]+=f->area;}
     const double scale=sc[q0++];
     b[18]+=scale/s[i].m*fmax(1,(w->c.gamma-1)/r[i].entropy_factor);
@@ -213,10 +233,11 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  {int badc=-1;
   #pragma omp parallel for schedule(static) reduction(max:missing_relative,badc) if(n>2048)
   for(int i=0;i<n;i++){
+   if(reg&&open[i])continue;
    double*cell=mem+21*i;missing_relative=fmax(missing_relative,cell[20]/cell[17]);
    if(!(cell[17]>0)||cell[20]>4096*DBL_EPSILON*cell[17])badc=badc>i?badc:i;
   }
-  if(badc>=0){for(int i=0;i<n;i++){double*cell=mem+21*i;if(!(cell[17]>0)||cell[20]>4096*DBL_EPSILON*cell[17]){
+  if(badc>=0){for(int i=0;i<n;i++){double*cell=mem+21*i;if(reg&&open[i])continue;if(!(cell[17]>0)||cell[20]>4096*DBL_EPSILON*cell[17]){
    fprintf(stderr,"[VAR_RE_NONRECIPROCAL_GEOMETRY] i=%d missing=%.17g perimeter=%.17g\n",i,cell[20],cell[17]);break;}}goto done;}}
  if(one_sided&&getenv("VP_RE_PAIR_DIAGNOSTIC"))fprintf(stderr,"[VAR_RE_SHARED_FACE] one_sided=%d relative=%.17g native_budget=%.17g\n",one_sided,missing_relative,4096*DBL_EPSILON);
  const char*backend=getenv("GFS_MATERIAL_DIFFUSION_BACKEND");
@@ -264,12 +285,15 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  }
  w->re_heat_sum=thermal;w->re_dye_sum=dye_mass;w->re_entropy_rate=entropy;w->re_limited=fs.limited;
  ok=1;
- done:free(vp_re_kix);vp_re_kix=NULL;free(mem);free(mass);free(faces);free(flux);free(pair);return ok;
+ done:free(open);free(vp_re_kix);vp_re_kix=NULL;free(mem);free(mass);free(faces);free(flux);free(pair);return ok;
 }
 int gfs_var_pressure_set_dye(GfsVarPressureWorkspace*w,const double*c){
  if(!w||!c||!(w->re_diff>0))return 0;
  for(int i=0;i<w->c.n;i++)if(!isfinite(c[i])||c[i]<-256*DBL_EPSILON||c[i]>1+256*DBL_EPSILON)return 0;
  memcpy(w->dye,c,(size_t)w->c.n*sizeof(double));return 1;
+}
+int gfs_var_pressure_get_dye(GfsVarPressureWorkspace*w,double*c){
+ if(!w||!c||!(w->re_diff>0)||!w->dye)return 0;memcpy(c,w->dye,(size_t)w->c.n*sizeof(double));return 1;
 }
 int gfs_var_pressure_get_dye_rate(GfsVarPressureWorkspace*w,double*r){
  if(!w||!r||!(w->re_diff>0))return 0;memcpy(r,w->dye_rate,(size_t)w->c.n*sizeof(double));return 1;

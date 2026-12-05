@@ -14,7 +14,13 @@ extern void gfs_var_pressure_region_solid(GfsVarPressureWorkspace*,int);
  * neighbour to walk to; the patch operator clips its cells by the solid as the whole-mesh operator does. Exterior
  * slots of the whole mesh (inflow / outflow samples) still forbid a patch. */
 static int gfs_vp_region_solid=0;
+/* 2026-12-05 (block evaluation for MPI): =1 while a region is built makes its operator carry the GFS_MATERIAL_REYNOLDS
+ * physics (viscosity, conduction, dye); the dye of the cells is taken from gfs_vp_region_dye (global cell order) at
+ * every evaluation. The patches of the local ticks stay inviscid (0). */
+static int gfs_vp_region_re=0;static const double*gfs_vp_region_dye=NULL;
+extern int gfs_var_pressure_get_dye(GfsVarPressureWorkspace*,double*);
 typedef struct {
+ int re;
  int nr,nt,cap;                       /* material slots, all slots */
  int *cell;                           /* global cell of each slot */
  int *depth;                          /* rings from the seeds (material slots) */
@@ -144,7 +150,8 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
  if(!R->sites||!R->s||!R->r||R->nr<2||R->nt<=R->nr){gfs_vp_region_why=12;return 0;}
  GfsVarPressureConfig cr=*c;cr.n=R->nr;cr.bc[0]=cr.bc[1]=2;cr.gravity[0]=cr.gravity[1]=0;
  cr.L[0]=cr.L[1]=h*sqrt((double)R->nr);
- {extern int gfs_var_pressure_create_inviscid;gfs_var_pressure_create_inviscid=1;R->w=gfs_var_pressure_create(&cr);gfs_var_pressure_create_inviscid=0;}
+ R->re=gfs_vp_region_re;
+ {extern int gfs_var_pressure_create_inviscid;gfs_var_pressure_create_inviscid=R->re?2:1;R->w=gfs_var_pressure_create(&cr);gfs_var_pressure_create_inviscid=0;}
  if(!R->w)gfs_vp_region_why=99;
  /* FIX 2026-11-30: the patch workspace takes the energy variable of the whole-mesh workspace (the runner sets it from
   * LAG_VAR_EXTENSIVE_ENERGY after the creation). Without this a patch evaluation computed the pressure from the
@@ -169,6 +176,9 @@ static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,Gfs
  if(!gfs_var_pressure_region(R->w,R->nt,R->sites,R->alias,R->h))return 0;
  gfs_var_pressure_region_solid(R->w,gfs_vp_region_solid);
  gfs_var_face_horizon(R->w,horizon);
+ if(R->re){double*dd=gfs_vp_region_dye?malloc((size_t)R->nr*sizeof(double)):NULL;if(!dd)return 0;
+  for(int q=0;q<R->nr;q++)dd[q]=gfs_vp_region_dye[R->cell[q]];
+  const int okd=gfs_var_pressure_set_dye(R->w,dd);free(dd);if(!okd)return 0;}
  const int ok=gfs_var_pressure_evaluate(R->w,R->s,R->r,&R->audit);
  if(ok)for(int q=0;q<R->nr;q++){const int i=R->cell[q];const double x0=cur[i].x[0],x1=cur[i].x[1];cur[i]=R->s[q];cur[i].x[0]=x0;cur[i].x[1]=x1;}
  (void)c;
@@ -194,7 +204,13 @@ static void gfs_vp_region_test(const GfsVarPressureWorkspace*wg,const GfsVarPres
  free(queue);free(dep);
  GfsVpRegion R;const double h=sqrt(c->L[0]*c->L[1]/n);
  GfsVarPressureState*cur=malloc((size_t)n*sizeof(*cur));
- if(cur&&gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h)){
+ /* GFS_VAR_REGION_RE=1: the region carries the GFS_MATERIAL_REYNOLDS physics (block evaluation); the dye rates are compared too */
+ double*dye=NULL,*dr0=NULL,*dr1=NULL;
+ {const char*re=getenv("GFS_VAR_REGION_RE");
+  if(re&&!strcmp(re,"1")){dye=malloc((size_t)n*sizeof(double));dr0=malloc((size_t)n*sizeof(double));dr1=malloc((size_t)n*sizeof(double));
+   if(dye&&dr0&&dr1&&gfs_var_pressure_get_dye((GfsVarPressureWorkspace*)wg,dye)&&gfs_var_pressure_get_dye_rate((GfsVarPressureWorkspace*)wg,dr0)){gfs_vp_region_re=1;gfs_vp_region_dye=dye;}}}
+ const int built=cur&&gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
+ if(built){
   memcpy(cur,b,(size_t)n*sizeof(*cur));
   const double t0=omp_get_wtime();
   const int ok=gfs_vp_region_evaluate(&R,c,cur,0);
@@ -203,7 +219,10 @@ static void gfs_vp_region_test(const GfsVarPressureWorkspace*wg,const GfsVarPres
   if(ok){
    double fs=0,ws=0;for(int i=0;i<n;i++){fs=fmax(fs,hypot(r0[i].force[0],r0[i].force[1]));ws=fmax(ws,fabs(r0[i].Wdot));}
    for(int dq=0;dq<=rings;dq++){
-    double df=0,dw=0,dv=0,dk=0,vs=0,ks=0;int cnt=0;
+    double df=0,dw=0,dv=0,dk=0,vs=0,ks=0,dd=0,ds=0,dh=0,hs=0;int cnt=0;
+    if(R.re&&gfs_var_pressure_get_dye_rate(R.w,dr1))for(int q=0;q<R.nr;q++)if(R.depth[q]==dq){const int i=R.cell[q];dd=fmax(dd,fabs(dr1[q]-dr0[i]));ds=fmax(ds,fabs(dr0[i]));
+     dh=fmax(dh,fabs(R.r[q].heat-r0[i].heat));hs=fmax(hs,fabs(r0[i].heat));}
+    if(R.re)fprintf(stderr,"[REGION_TEST]  ring %d |d dye rate|/max(ring) %.3e |d heat|/max(ring) %.3e\n",dq,ds>0?dd/ds:0,hs>0?dh/hs:0);
     for(int q=0;q<R.nr;q++)if(R.depth[q]==dq){const int i=R.cell[q];cnt++;
      df=fmax(df,hypot(R.r[q].force[0]-r0[i].force[0],R.r[q].force[1]-r0[i].force[1]));dw=fmax(dw,fabs(R.r[q].Wdot-r0[i].Wdot));
      dv=fmax(dv,fabs(R.r[q].Vdot-r0[i].Vdot));dk=fmax(dk,fabs(R.r[q].Kdot-r0[i].Kdot));vs=fmax(vs,fabs(r0[i].Vdot));ks=fmax(ks,fabs(r0[i].Kdot));}
@@ -211,5 +230,49 @@ static void gfs_vp_region_test(const GfsVarPressureWorkspace*wg,const GfsVarPres
    }
   }
  }
+ gfs_vp_region_dye=NULL;free(dye);free(dr0);free(dr1);
  gfs_vp_region_free(&R);free(cur);free(seed);
+}
+
+/* GFS_VAR_BLOCK_TEST=<bx>x<by> (DIAGNOSTIC, 2026-12-05, MPI stage 1b): the whole mesh evaluated as bx*by blocks. A block
+ * = the cells of one rectangle of the box (seeds) + GFS_VAR_BLOCK_TEST_RINGS (12) rings of material + 2 sample rings,
+ * with the GFS_MATERIAL_REYNOLDS physics. The rates of the seeds are compared with the whole-mesh evaluation r0 of the
+ * same state; the times show the cost of the halo. This is what one MPI rank would evaluate. */
+static void gfs_vp_block_test(const GfsVarPressureWorkspace*wg,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*b,const GfsVarPressureRate*r0){
+ const char*e=getenv("GFS_VAR_BLOCK_TEST");if(!e)return;
+ static long calls=0;if(calls++%50)return;
+ int bx=1,by=1;if(sscanf(e,"%dx%d",&bx,&by)<2){bx=1;by=atoi(e);}if(bx<1||by<1||bx*by<2)return;
+ const char*er=getenv("GFS_VAR_BLOCK_TEST_RINGS");const int rings=er&&atoi(er)>0?atoi(er):12;
+ unsigned char*seed=malloc((size_t)n);GfsVarPressureState*cur=malloc((size_t)n*sizeof(*cur));
+ double*dye=malloc((size_t)n*sizeof(double)),*dr0=malloc((size_t)n*sizeof(double)),*dr1=malloc((size_t)n*sizeof(double));
+ if(!seed||!cur||!dye||!dr0||!dr1){free(seed);free(cur);free(dye);free(dr0);free(dr1);return;}
+ const int re=gfs_var_pressure_get_dye((GfsVarPressureWorkspace*)wg,dye)&&gfs_var_pressure_get_dye_rate((GfsVarPressureWorkspace*)wg,dr0);
+ double fs=0,ws=0,vs=0,ks=0,hs=0,ds=0;
+ for(int i=0;i<n;i++){fs=fmax(fs,hypot(r0[i].force[0],r0[i].force[1]));ws=fmax(ws,fabs(r0[i].Wdot));vs=fmax(vs,fabs(r0[i].Vdot));ks=fmax(ks,fabs(r0[i].Kdot));hs=fmax(hs,fabs(r0[i].heat));if(re)ds=fmax(ds,fabs(dr0[i]));}
+ const double h=sqrt(c->L[0]*c->L[1]/n);double tb=0,te=0,DF=0,DW=0,DV=0,DK=0,DH=0,DD=0;long slots=0,mats=0;int fails=0;
+ for(int k=0;k<bx*by;k++){
+  int own=0;
+  for(int i=0;i<n;i++){int ix=(int)floor(b[i].x[0]/c->L[0]*bx),iy=(int)floor(b[i].x[1]/c->L[1]*by);ix=ix<0?0:ix>=bx?bx-1:ix;iy=iy<0?0:iy>=by?by-1:iy;seed[i]=(unsigned char)(ix+bx*iy==k);own+=seed[i];}
+  GfsVpRegion R;const double t0=omp_get_wtime();
+  gfs_vp_region_re=re;gfs_vp_region_dye=dye;const int built=gfs_vp_region_build(&R,wg,c,n,b,seed,rings,h);gfs_vp_region_re=0;
+  const double t1=omp_get_wtime();
+  if(!built){fprintf(stderr,"[BLOCK_TEST] block %d own %d: build failed (why %d)\n",k,own,gfs_vp_region_why);gfs_vp_region_free(&R);fails++;continue;}
+  memcpy(cur,b,(size_t)n*sizeof(*cur));
+  const int ok=gfs_vp_region_evaluate(&R,c,cur,0);
+  const double t2=omp_get_wtime();
+  double df=0,dw=0,dv=0,dk=0,dh=0,dd=0;
+  if(ok){const int rd=re&&gfs_var_pressure_get_dye_rate(R.w,dr1);
+   for(int q=0;q<R.nr;q++)if(R.depth[q]==0){const int i=R.cell[q];
+    df=fmax(df,hypot(R.r[q].force[0]-r0[i].force[0],R.r[q].force[1]-r0[i].force[1]));dw=fmax(dw,fabs(R.r[q].Wdot-r0[i].Wdot));
+    dv=fmax(dv,fabs(R.r[q].Vdot-r0[i].Vdot));dk=fmax(dk,fabs(R.r[q].Kdot-r0[i].Kdot));dh=fmax(dh,fabs(R.r[q].heat-r0[i].heat));
+    if(rd)dd=fmax(dd,fabs(dr1[q]-dr0[i]));}}
+  else fails++;
+  fprintf(stderr,"[BLOCK_TEST] block %d own %d material %d slots %d build %.4g s evaluate %.4g s ok %d failure %d | dF %.2e dWdot %.2e dVdot %.2e dKdot %.2e dheat %.2e ddye %.2e (of the whole-mesh maxima)\n",
+   k,own,R.nr,R.nt,t1-t0,t2-t1,ok,R.audit.failure,fs>0?df/fs:0,ws>0?dw/ws:0,vs>0?dv/vs:0,ks>0?dk/ks:0,hs>0?dh/hs:0,ds>0?dd/ds:0);
+  tb+=t1-t0;te+=t2-t1;slots+=R.nt;mats+=R.nr;DF=fmax(DF,df);DW=fmax(DW,dw);DV=fmax(DV,dv);DK=fmax(DK,dk);DH=fmax(DH,dh);DD=fmax(DD,dd);
+  gfs_vp_region_free(&R);
+ }
+ fprintf(stderr,"[BLOCK_TEST] %dx%d blocks rings %d cells %d: material %ld (%.3f n) slots %ld (%.3f n) build %.4g s evaluate %.4g s fails %d | max dF %.2e dWdot %.2e dVdot %.2e dKdot %.2e dheat %.2e ddye %.2e\n",
+  bx,by,rings,n,mats,(double)mats/n,slots,(double)slots/n,tb,te,fails,fs>0?DF/fs:0,ws>0?DW/ws:0,vs>0?DV/vs:0,ks>0?DK/ks:0,hs>0?DH/hs:0,ds>0?DD/ds:0);
+ gfs_vp_region_dye=NULL;free(seed);free(cur);free(dye);free(dr0);free(dr1);
 }

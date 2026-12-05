@@ -319,8 +319,11 @@ static int restore_recorded_cuts(GfsVarPressureWorkspace *w,const char *path)
     return 1;
 }
 
-/* A patch workspace (exterior samples, region mode) carries the hyperbolic operator only: physical viscosity,
- * conduction and dye need the periodic whole mesh and enter the patch cells through the slow part of the host. */
+/* A patch workspace (exterior samples, region mode) of the local ticks carries the hyperbolic operator only (=1):
+ * physical viscosity, conduction and dye of GFS_MATERIAL_REYNOLDS enter the patch cells through the slow part of the
+ * host. =2 (2026-12-05, block evaluation for MPI): a region workspace WITH that physics; its rates are those of the
+ * whole mesh for the cells a few rings inside the material edge (the same formulas; a cell next to a prescribed
+ * sample has no exchange through the faces it cannot close). */
 int gfs_var_pressure_create_inviscid=0;
 GfsVarPressureWorkspace*gfs_var_pressure_create(const GfsVarPressureConfig*c){
  if(!c||c->n<2||!(c->gamma>1)||!(c->L[0]>0)||!(c->L[1]>0)||
@@ -332,11 +335,11 @@ GfsVarPressureWorkspace*gfs_var_pressure_create(const GfsVarPressureConfig*c){
  w->c=*c;w->h=sqrt(c->L[0]*c->L[1]/c->n);w->mesh.n=c->n;w->mesh.dim=2;
  for(int k=0;k<2;k++){w->mesh.L[k]=c->L[k];w->mesh.bc[k]=c->bc[k];}
  const char *re_text=getenv("GFS_MATERIAL_REYNOLDS");
- if(re_text && *re_text && strcmp(re_text,"0") && !gfs_var_pressure_create_inviscid){
+ if(re_text && *re_text && strcmp(re_text,"0") && gfs_var_pressure_create_inviscid!=1){
   char *end;
   double reynolds=strtod(re_text,&end);
   if(end==re_text || *end || !(reynolds>0) || !isfinite(reynolds) ||
-     c->bc[0]!=0 || c->bc[1]!=0 || c->gravity[0]!=0 || c->gravity[1]!=0){
+     (gfs_var_pressure_create_inviscid!=2 && (c->bc[0]!=0 || c->bc[1]!=0)) || c->gravity[0]!=0 || c->gravity[1]!=0){
    gfs_var_pressure_destroy(w);return NULL;
   }
   /* Reference KH velocity jump times layer separation is 2. */
@@ -416,6 +419,11 @@ static long *vp_fo,*vp_io,*vp_inc;static int *vp_own;static int vp_inc_ok,vp_has
  * bound of the last whole-mesh evaluation is kept here for the runner. */
 static double vp_slow_dt=HUGE_VAL;
 double gfs_var_slow_bound(void){return vp_slow_dt;}
+/* 2026-12-05: the same routine in region mode (block evaluation). A neighbour slot j >= n is an image of a material
+ * cell (alias) or a prescribed sample; its state comes from the slots, its reaction goes to the aliased cell or is
+ * dropped (the sample is not evaluated). On the periodic whole mesh every j < n and nothing changes. */
+#define VP_SJ(J) ((J)<n?s+(J):w->sites+(J))
+#define VP_JA(J) ((J)<n?(J):(w->alias&&w->alias[J]>=0?w->alias[J]:-1))
 static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*a){
  int n=w->c.n,bad=0;double nu=w->re_diff;
@@ -429,7 +437,7 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
    if(f->mirror){bad=1;continue;}
    double z=f->area/f->distance,x=f->r[0],y=f->r[1];
    xx+=z*x*x;xy+=z*x*y;yy+=z*y*y;
-   for(int d=0;d<2;d++){double dv=s[j].v[d]-s[i].v[d];t[2*d]+=z*dv*x;t[2*d+1]+=z*dv*y;}
+   for(int d=0;d<2;d++){double dv=VP_SJ(j)->v[d]-s[i].v[d];t[2*d]+=z*dv*x;t[2*d+1]+=z*dv*y;}
   }
   double det=xx*yy-xy*xy;
   if(!(det>0)||!isfinite(det)){bad=1;continue;}
@@ -458,7 +466,7 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
    double ax=z*(b[0]*f->r[0]+b[1]*f->r[1]),ay=z*(b[1]*f->r[0]+b[2]*f->r[1]);
    double fx=b[3]*ax+b[4]*ay,fy=b[4]*ax+b[5]*ay;
    pq[3*(foff[i]+k)]=fx;pq[3*(foff[i]+k)+1]=fy;
-   gx+=ax;gy+=ay;S+=hypot(ax,ay)/sqrt(s[j].m);
+   gx+=ax;gy+=ay;S+=hypot(ax,ay)/sqrt(VP_SJ(j)->m);
   }
   S+=hypot(gx,gy)/sqrt(s[i].m);b[7]=S;b[8]=gx;b[9]=gy;
   /* |G_i v|² <= S_i sum_k |a_ik| sqrt(m_k) |v_k|². */
@@ -467,10 +475,10 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
   for(int k=0;k<g->faces;k++){
    GfsFvNativeFace*f=g->face+k;int j=f->j;double z=f->area/f->distance;
    double ax=z*(b[0]*f->r[0]+b[1]*f->r[1]),ay=z*(b[1]*f->r[0]+b[2]*f->r[1]);
-   pq[3*(foff[i]+k)+2]=scale*hypot(ax,ay)/sqrt(s[j].m);
+   pq[3*(foff[i]+k)+2]=scale*hypot(ax,ay)/sqrt(VP_SJ(j)->m);
   }
  }
- if(vp_inc_ok){   /* per-cell gather in the serial order of the slots */
+ if(vp_inc_ok&&!w->cylinder){   /* per-cell gather in the serial order of the slots */
 #pragma omp parallel for schedule(static)
   for(int t=0;t<n;t++){
    int done=0;
@@ -486,13 +494,13 @@ static int vp_physical_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressureS
  }else{
  for(int i=0;i<n;i++){
   GfsFvGeometry*g=w->mesh.geometry+i;
-  for(int k=0;k<g->faces;k++){const int j=g->face[k].j;const double fx=pq[3*(foff[i]+k)],fy=pq[3*(foff[i]+k)+1];
-   r[i].force[0]+=fx;r[i].force[1]+=fy;r[j].force[0]-=fx;r[j].force[1]-=fy;}
+  for(int k=0;k<g->faces;k++){const int j=VP_JA(g->face[k].j);const double fx=pq[3*(foff[i]+k)],fy=pq[3*(foff[i]+k)+1];
+   r[i].force[0]+=fx;r[i].force[1]+=fy;if(j>=0){r[j].force[0]-=fx;r[j].force[1]-=fy;}}
  }
  for(int i=0;i<n;i++){
   GfsFvGeometry*g=w->mesh.geometry+i;
   w->visc[i][10]+=own[i];
-  for(int k=0;k<g->faces;k++)w->visc[g->face[k].j][10]+=pq[3*(foff[i]+k)+2];
+  for(int k=0;k<g->faces;k++){const int j=VP_JA(g->face[k].j);if(j>=0)w->visc[j][10]+=pq[3*(foff[i]+k)+2];}
  }
  }
  free(foff);free(pq);free(own);
