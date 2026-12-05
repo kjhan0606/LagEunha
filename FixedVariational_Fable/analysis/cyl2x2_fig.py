@@ -34,7 +34,7 @@ for key, lab, col in cases:
             if m:
                 contacts.append((float(m.group(1)), float(m.group(2)), int(m.group(3)), float(m.group(4)), float(m.group(5))))
         elif 'variational_pressure_stop' in line and 'RK4_FAILURE_SNAPSHOT' in line:
-            m = re.search(r't_start=(\S+)', line); stop = float(m.group(1)) if m else None
+            m = re.search(r't_start=([0-9.eE+-]+)', line); stop = float(m.group(1)) if m else None
     data[key] = dict(t=np.array(t), d=np.array(d), ap=np.array(ap), g1=np.array(g1), g2=np.array(g2), fails=np.array(fails),
                      contacts=np.array(contacts) if contacts else np.zeros((0, 5)), stop=stop, lab=lab, col=col)
 fig, ax = plt.subplots(2, 2, figsize=(13, 8.5))

@@ -306,6 +306,7 @@ typedef struct{
  long long*lid;double(*xb)[2];int*src;GfsVarPressureState*loc;      /* per local entry: id, build position, own particle it images (-1: fetched) */
  int*fscnt,*fsdsp,*frcnt,*frdsp,*fsidx,*fridx,fnsend,fnrecv;GfsVarPressureState*fsbuf,*frbuf;
  double tb[4];long builds;
+ int evals;      /* evaluations of this block (the first one creates the region workspace) */
 }GfsVpDistBlock;
 static GfsVpDistBlock gfs_vp_db;
 static void gfs_vp_dist_block_free(GfsVpDistBlock*B){
@@ -447,6 +448,8 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
   free(skip);free(ownm);free(bd);free(sg);memset(a,0,sizeof(*a));a->failure=inject?50:(R->audit.failure?R->audit.failure:51);a->dt=HUGE_VAL;return 0;}
  if(gfs_vp_mb_scalar&&!(gfs_var_pressure_get_dye_rate(R->w,B->drate)&&gfs_var_pressure_set_dye_rate(w,B->drate))){fprintf(stderr,"[DIST] rank %d: dye rate\n",rank);MPI_Abort(comm,99);}
  const double t2=MPI_Wtime();
+ {static double tf=0,tl=0;static long nf_=0,nl_=0;if(B->evals++==0){tf+=t2-t1;nf_++;}else{tl+=t2-t1;nl_++;}
+  static long cc2=0;if(rank==0&&cc2++%20==0)fprintf(stderr,"[DIST] evaluation time of rank 0: first evaluation of a block %.4f s (mean of %ld), later evaluations %.4f s (mean of %ld)\n",nf_?tf/nf_:0,nf_,nl_?tl/nl_:0,nl_);}
  if(!gfs_var_cell_bounds(R->w,bd)||!gfs_var_cell_signal(R->w,sg)){fprintf(stderr,"[DIST] rank %d: cell bounds\n",rank);MPI_Abort(comm,99);}
  long double en=0;
  for(int i=0;i<n;i++){const double x0=st[i].x[0],x1=st[i].x[1];st[i]=B->loc[i];st[i].x[0]=x0;st[i].x[1]=x1;r[i]=R->r[i];
