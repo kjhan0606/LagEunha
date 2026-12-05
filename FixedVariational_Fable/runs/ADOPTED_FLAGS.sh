@@ -3,7 +3,14 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v197; ADOPTED_3D=solver_cd74a
+ADOPTED_1D=p38; ADOPTED_2D=v218; ADOPTED_3D=solver_cd74a
+# 2026-12-06 (user: "v218을 기본 2D로"): 2D v218 = v197 defaults + switches that are off by default (MPI distributed runner
+# GFS_VAR_DIST, GFS_VAR_REGION_RE, GFS_VAR_CONTACT_ELASTIC, GFS_VAR_DIFF_LIMIT_ROWSUM, diagnostics) + bit-identical speed work of the local
+# ticks (v213 parallel patch geometry + contact skip, v214/v215 lazy replay of held cells outside the patch slots + list loops, v216
+# boundary buffers, v217 sparse weight table of patch grids, v218 parallel kinetic transpose with exterior samples). Identity with v197:
+# all 13 fields of every cell identical on the first segment of all nine families (runs/id218: cyl, gresho, kepler, khi, noh, rp12, rp3,
+# rt, sedov2d) and on Re 20 cylinder restarts (two settings) and KH 256 (runs/v213_ident). Same-core times v212 -> v218: cylinder with
+# pair patches 85.9 -> 27.8 s, default cylinder 754.5 -> 591.4 s, KH 256 16.6 -> 15.9 s (figs/speed/tick_speed_v212_v218.png).
 # 2026-12-05 (user: "v197로 올려"): 2D v197 = v187 + parallel efficiency v188-v192 (bit-identical to the serial code; v189 removes
 # the run-to-run differences of the atomic bound sums) + solid-body diffusion limits v193-v197 (conductance of a face and viscous
 # stress of a cell limited to what one step carries, level 1; GFS_VAR_VISCOSITY_NU runs only).
