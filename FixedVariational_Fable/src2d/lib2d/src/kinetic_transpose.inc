@@ -71,7 +71,11 @@ static void kinetic_trace_transpose_serial(GfsVarPressureWorkspace*w,FaceShapeCe
  * and GFS_VAR_SERIAL_GATHER=1 use the serial routine. */
 static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,GfsVarPressureRate*r,const SharedGraph*g){
  const int n=g->n;
- if(!vp_inc_ok||vp_has_ext||vp_trace_split()||g->nx||n!=w->c.n){kinetic_trace_transpose_serial(w,c,r,g);return;}
+ /* v218 (2026-12-06): meshes with exterior samples (the cylinder) take the parallel gathers too; the faces to the samples
+  * are added in the serial order: the exterior edges after all edges, and the work on the samples after the gathers
+  * (only the global sum vp_weight_external depends on that order). GFS_VAR_KT_EXT_SERIAL=1: the serial routine. */
+ static int ksx=-1;if(ksx<0){const char*e=getenv("GFS_VAR_KT_EXT_SERIAL");ksx=e&&!strcmp(e,"1");}
+ if(!vp_inc_ok||((vp_has_ext||g->nx)&&ksx)||vp_trace_split()||n!=w->c.n){kinetic_trace_transpose_serial(w,c,r,g);return;}
  const long T=vp_fo[n];
  int*ek=malloc((size_t)(T+1)*sizeof(int));double*bq=malloc(2*(size_t)T*sizeof(double)+16);
  if(!ek||!bq){free(ek);free(bq);kinetic_trace_transpose_serial(w,c,r,g);return;}
@@ -102,6 +106,17 @@ static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,Gf
    }
   }
  }
+ /* faces to prescribed exterior samples, after all edges, in their order (as the serial routine) */
+ for(int k=0;k<g->nx;k++){
+  SharedEdge edge=g->xedge[k];int i=edge.i;const GfsFvNativeFace*f=edge.f;const GfsVarPressureState*sj=w->sites+edge.j;
+  const double z=.5*(vp_metric_split()?g->peff[i]:g->rate[i]-g->kin[i])/f->distance,force=f->area*(edge.left_z+edge.right_z)*z;
+  const double li=vp_face_velocity_impedance()?edge.left_z/(edge.left_z+edge.right_z):.5,lj=1-li;
+  for(int d=0;d<2;d++){
+   r[i].force[d]+=force*(li*f->normal[d]-f->centroid[d]/f->distance);
+   vp_weight_external+=force*(lj*f->normal[d]-(f->r[d]-f->centroid[d])/f->distance)*sj->v[d];
+   for(int k=0;k<2;k++)c[i].motion_dual[d][k]+=vp_trace_grad()*li*force*f->normal[d]*f->centroid[k];
+  }
+ }
  #pragma omp parallel for schedule(static)
  for(int i=0;i<n;i++){
   const GfsFvGeometry*geom=w->mesh.geometry+i;
@@ -121,6 +136,15 @@ static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,Gf
    const double b=bq[2*sl+d];
    if(role&1)r[t].force[d]-=b;
    if(role&2)r[t].force[d]+=vp_sign(f->mirror,d)*b;
+  }
+ }
+ /* the velocity fit of a cell next to a sample: the work on the sample, in the serial order of (cell, face, d) */
+ if(vp_has_ext)for(int i=0;i<n;i++){
+  const GfsFvGeometry*geom=w->mesh.geometry+i;
+  for(int k=0;k<geom->faces;k++){
+   const GfsFvNativeFace*f=geom->face+k;const int j=f->j;if(j<w->c.n)continue;
+   const long sl=vp_fo[i]+k;
+   for(int d=0;d<2;d++){const double b=bq[2*sl+d];vp_weight_external+=b*w->sites[j].v[d];}
   }
  }
  free(ek);free(bq);

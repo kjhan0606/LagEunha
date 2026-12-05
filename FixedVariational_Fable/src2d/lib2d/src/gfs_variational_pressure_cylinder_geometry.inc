@@ -168,6 +168,30 @@ static void vp_cylinder_grid_prepare(GfsVarPressureWorkspace*w,const GfsVarPress
  }
  g->mesh.n=nt;g->mesh.dim=2;g->mesh.bc[0]=g->mesh.bc[1]=GFS_FV_REFLECT;
 }
+/* v217 (2026-12-06): for a patch of the local ticks (few cells in a box grid that spans all its slots) the weight bound
+ * of fv_boxw_build is filled only for the boxes that the cell construction reads (the box of each cell 0..nq-1, as
+ * fv_native_cell computes it): the largest weight in the (2k+1)^2 window of boxes, clipped or wrapped like the separable
+ * passes of fv_boxw_build, which is the same number (a maximum). Other entries are not read. */
+static double*vp_boxw_build_cells(const GfsFvMesh*m,const int nc[3],const int*head,const int*next,int nq,const double(*x)[3],const double*cw){
+ const long total=(long)nc[0]*nc[1]*nc[2];
+ double*out=fv_memory(NULL,3*(size_t)total*sizeof(double));
+ for(int i=0;i<nq;i++){
+  int ci[2];for(int a=0;a<2;a++){ci[a]=(int)floor((x[i][a]-m->lo[a])/cw[a]);if(ci[a]>=nc[a])ci[a]=nc[a]-1;if(ci[a]<0)ci[a]=0;}
+  const long box=(long)ci[1]*nc[0]+ci[0];
+  for(int k=1;k<=3;k++){
+   double mx=-HUGE_VAL;
+   for(int db=-k;db<=k;db++){
+    int jb=ci[1]+db;if(m->bc[1]==GFS_FV_PERIODIC)jb=((jb%nc[1])+nc[1])%nc[1];else if(jb<0||jb>=nc[1])continue;
+    for(int da=-k;da<=k;da++){
+     int ja=ci[0]+da;if(m->bc[0]==GFS_FV_PERIODIC)ja=((ja%nc[0])+nc[0])%nc[0];else if(ja<0||ja>=nc[0])continue;
+     for(int j=head[(long)jb*nc[0]+ja];j>=0;j=next[j])if(m->cell[j].W>mx)mx=m->cell[j].W;
+    }
+   }
+   out[(k-1)*total+box]=mx;
+  }
+ }
+ return out;
+}
 static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,const double*W){
  int n=w->c.n,nt=w->nt,bad=0,maximum=0;double Wmax=-HUGE_VAL;
  vp_cylinder_grid_prepare(w,s);VpCylinderGrid*grid=&w->cylinder_grid;
@@ -178,7 +202,8 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
   m.cell[j].W=a>=0?W[a]:w->sites[j].W;Wmax=fmax(Wmax,m.cell[j].W);
  }
  if(!w->mesh.geometry)w->mesh.geometry=calloc(n,sizeof(*w->mesh.geometry));m.geometry=w->mesh.geometry;
- double*boxw=fv_localw_on()?fv_boxw_build(&m,nc,head,next):NULL;fv_boxw=boxw;fv_boxw_total=grid->total;   /* distance-resolved weight bound */
+ double*boxw=!fv_localw_on()?NULL:((long)n*64<(long)grid->total?vp_boxw_build_cells(&m,nc,head,next,n,(const double(*)[3])x,cw):fv_boxw_build(&m,nc,head,next));
+ fv_boxw=boxw;fv_boxw_total=grid->total;   /* distance-resolved weight bound */
 /* 2026-12-06 (v213): a patch of the local ticks (n <= 1024) is built in parallel too, one cell per chunk; the cells are
   * independent and the reductions are maxima, so the geometry is bit-identical with the serial build */
  const int vp_geo_chunk=n>1024?32:1;

@@ -4,22 +4,33 @@
 static int gfs_vp_cylinder_boundary(SimParameters*s,GfsVarPressureWorkspace*w,
  const GfsVarPressureState*state,double time){
  int n=VORO_NP(s);treevorostressrk4particletype*saved=(void*)VORORK4_TBP(s);
- treevorostressrk4particletype*copy=malloc((size_t)n*sizeof(*copy));
- if(!copy)return 0;memcpy(copy,saved,(size_t)n*sizeof(*copy));
+ /* v216 (2026-12-06): the work arrays persist between calls (a fresh array of all particles at every call cost its
+  * page faults) and the per-particle loops run in parallel; every element is computed as before (bit-identical) */
+ static treevorostressrk4particletype*copy=NULL;static long ncopy=0;
+ static long long*ids=NULL;static long nids=0;static GfsVarPressureState*all=NULL;static long nall=0;
+ if(n>ncopy){free(copy);copy=malloc((size_t)n*sizeof(*copy));ncopy=copy?n:0;}
+ if(!copy)return 0;
+ #pragma omp parallel for schedule(static) if(n>8192)
+ for(long c0=0;c0<n;c0+=4096){const long c1=c0+4096<n?c0+4096:n;memcpy(copy+c0,saved+c0,(size_t)(c1-c0)*sizeof(*copy));}
+ #pragma omp parallel for schedule(static) if(n>8192)
  for(int i=0;i<n;i++){
   copy[i].x=state[i].x[0];copy[i].y=state[i].x[1];copy[i].vx=state[i].v[0];copy[i].vy=state[i].v[1];
   copy[i].weight.W=state[i].W;copy[i].weight_thermal.V=state[i].V;copy[i].weight_thermal.U=state[i].U;
  }
- if(VORORK4_TBPP(s)){free(copy);return 0;}
+ if(VORORK4_TBPP(s))return 0;
  VORORK4_TBP(s)=(void*)copy;
- if(!gfs_material_evaluation_set(time,1e-4,1)){VORORK4_TBP(s)=(void*)saved;free(copy);return 0;}
+ if(!gfs_material_evaluation_set(time,1e-4,1)){VORORK4_TBP(s)=(void*)saved;return 0;}
  gfs_material_cylinder_padding(s,0);gfs_material_evaluation_clear();
- int nt=n+VORO_NPAD(s);long long*ids=malloc(n*sizeof(*ids));
- GfsVarPressureState*all=calloc(nt,sizeof(*all));
- for(int i=0;i<n;i++)ids[i]=PINDX(copy+i);
+ int nt=n+VORO_NPAD(s);
+ if(n>nids){free(ids);ids=malloc((size_t)n*sizeof(*ids));nids=ids?n:0;}
+ if(nt>nall){free(all);all=malloc((size_t)nt*sizeof(*all));nall=all?nt:0;}
+ if(ids){
+  #pragma omp parallel for schedule(static) if(n>8192)
+  for(int i=0;i<n;i++)ids[i]=PINDX(copy+i);}
  const GfsCylinderMaterialSites*b=gfs_material_cylinder_sites(n,nt,ids);int ok=b&&all;
  if(ok){
   treevorostressrk4particletype*pad=(void*)VORORK4_TBPP(s);double gamma=GAS_GAMMA(s);
+  #pragma omp parallel for schedule(static) if(nt>8192)
   for(int j=0;j<nt;j++){
    treevorostressrk4particletype*p=j<n?copy+j:pad+j-n;
    double V=p->weight_thermal.V,U=p->weight_thermal.U,m=p->mass,P=(gamma-1)*U/V;
@@ -33,8 +44,8 @@ static int gfs_vp_cylinder_boundary(SimParameters*s,GfsVarPressureWorkspace*w,
       fwrite(b->alias,sizeof(int),nt,f)!=(size_t)nt||fclose(f))ok=0;
   }
  }
- free(all);free(ids);my_free(VORORK4_TBPP(s));VORORK4_TBPP(s)=NULL;VORO_NPAD(s)=0;
- VORORK4_TBP(s)=(void*)saved;free(copy);return ok;
+ my_free(VORORK4_TBPP(s));VORORK4_TBPP(s)=NULL;VORO_NPAD(s)=0;
+ VORORK4_TBP(s)=(void*)saved;return ok;
 }
 int gfs_var_set_extensive(GfsVarPressureWorkspace*,int);
 /* A generator that reaches the solid is stopped there: its position is returned to the fluid side and the
