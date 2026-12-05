@@ -155,6 +155,14 @@ static double gfs_material_ssprk2_mpi(SimParameters*s,
  treevorork4particletype*(*cells)(SimParameters*,int,int,int*),
  void(*linked)(SimParameters*,postype,postype,postype,postype,postype,void(*)(SimParameters*,postype)),
  void(*post)(SimParameters*)){
+ /* GFS_VAR_DIST=1 (2026-12-06, distributed runner, stage 3a): no replicated view; every rank runs the step with its own
+  * particles (gfs_variational_pressure_dist.inc), then the particles go to the owners of the positions they reached */
+ if(gfs_vp_dist_mode()&&NID(s)>1){
+  const double h=gfs_material_ssprk2_native(s,padding,neighbors,cells,linked,post);
+  double hb[2]={h,-h};MPI_Allreduce(MPI_IN_PLACE,hb,2,MPI_DOUBLE,MPI_MIN,MPI_COMM(s));if(hb[0]!=-hb[1])MPI_Abort(MPI_COMM(s),99);
+  migrateTreeVorork4Particles(s);
+  return h;
+ }
  /* GFS_VAR_PPADDING_PROBE=<w> (DIAGNOSTIC, 2026-12-05, distributed design): time of the k-section halo exchange
   * ppadding() of the original code on the distributed particles, halo width = w mean spacings; first step only. */
  {static int done=0;const char*e=getenv("GFS_VAR_PPADDING_PROBE");

@@ -144,7 +144,10 @@ static void gfs_vp_mb_serve(void){
  free(st);free(dye);
 }
 static void gfs_vp_mb_end(void){int cmd=0;MPI_Bcast(&cmd,1,MPI_INT,0,MPI_Comm_f2c(gfs_material_mpi_fcomm()));}
-/* whole-mesh evaluation of the runner */
+/* whole-mesh evaluation of the runner (distributed runner: gfs_variational_pressure_dist.inc) */
+static SimParameters*gfs_vp_dist_sim;
+static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*,GfsVarPressureState*,GfsVarPressureRate*,GfsVarPressureAudit*);
 static int gfs_vp_whole_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st,GfsVarPressureRate*r,GfsVarPressureAudit*a){
+ if(gfs_vp_dist_sim)return gfs_vp_dist_evaluate(w,st,r,a);
  return gfs_vp_mb_on()?gfs_vp_mb_evaluate(w,st,r,a):gfs_var_pressure_evaluate(w,st,r,a);
 }

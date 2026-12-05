@@ -208,6 +208,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  double *dacc=scalar?calloc((size_t)n,sizeof(double)):NULL,*dprev=scalar?malloc((size_t)n*sizeof(double)):NULL;
  if(scalar&&(!dacc||!dprev||!gfs_var_pressure_get_dye_rate(w,dprev))){free(dacc);free(dprev);return 0;}
  int ok=bound&&Ust&&eprev&&hi&&vh&&ah&&lev&&bg&&pend&&gfs_var_cell_bounds(w,bound);
+ ok=gfs_vp_dist_and(ok);
  double H=0,worst=0;int N=1,Lmax=0,ticks=0;long nfine=0;
  /* GFS_VAR_BLOCK_REGION=K: local ticks. Patch = cells with a finer level + K rings; the cells within K - G rings
   * (GFS_VAR_BLOCK_GUARD=G, default 2 as in 1D and 3D) take the ticks, the outer G rings are evaluated with the patch but held. */
@@ -229,6 +230,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    const double dx=b[i].x[0]-cx,dy=b[i].x[1]-cy,q=dx*dx+dy*dy+eps*eps;bg[i]=eta/sqrt(gm/(q*sqrt(q)));}
    bound[i]=fmin(bound[i],bg[i]);}
   double hb=a0->dt;for(int i=0;i<n;i++)if(!(skip&&skip[i]))hb=fmin(hb,bound[i]);
+  hb=gfs_vp_dist_min(hb);      /* distributed runner: the smallest bound of all ranks */
   hb*=shrink;
   H=ldexp(hb,Lreq);if(cap>0)H=fmin(H,cap);if(gfs_rk4_step_ceiling>0)H=fmin(H,gfs_rk4_step_ceiling);
   /* physics that only the whole-mesh operator has (viscosity) is held over the macro step: its bound limits H */
@@ -252,7 +254,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    * patch operator); without the switch a mesh with the solid body takes whole-mesh steps as before */
   static int solid=-1;if(solid<0){const char*e=getenv("GFS_VAR_BLOCK_SOLID");solid=e&&!strcmp(e,"1");}
   gfs_vp_region_solid=cyl&&solid;
-  if(ron&&Lmax>0&&!(vp>0)&&(!cyl||solid)){
+  if(ron&&Lmax>0&&!(vp>0)&&(!cyl||solid)&&!gfs_vp_dist_sim){
    int *lv=malloc((size_t)n*sizeof(int)),*dq=malloc((size_t)2*n*sizeof(int));unsigned char*sd=malloc((size_t)n);
    double *sig=malloc((size_t)n*sizeof(double));
    double best=.9*N;int bj=-1;
@@ -429,6 +431,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    cur[i].fraction=cur[i].W;cur[i].fraction_valid=1;
    if(!(cur[i].U>0)||!isfinite(cur[i].U)||!isfinite(cur[i].W)){ok=0;bad=i;why=3;}
   }
+  ok=gfs_vp_dist_and(ok);      /* distributed runner: every rank stops if one does (the evaluation below is collective) */
   if(!ok)break;
   if(cyl){
    for(int i=0;i<n;i++){
@@ -563,6 +566,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   out[i].v[0]=vh[i][0];out[i].v[1]=vh[i][1];out[i].U=Ust[i];out[i].fraction=out[i].W;out[i].fraction_valid=1;
   if(!(out[i].U>0)||!isfinite(out[i].U)){ok=0;bad=i;why=4;break;}
  }
+ ok=gfs_vp_dist_and(ok);
  if(ok&&scalar){for(int i=0;i<n;i++){dc[i]=dacc[i]/H;dye_stage[i]=dye0[i]+H*dc[i]/b[i].m;}ok=gfs_var_pressure_set_dye(w,dye_stage);}
  free(dacc);free(dprev);
  if(ok){
@@ -573,7 +577,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    if(sel)fprintf(stderr,"[BLOCK_KDK] macro step = (top step)/2^%d, estimated work %.3f of whole-mesh ticks%s\n",seljump,selcost,patch?"":" (patch could not be built: whole-mesh ticks)");
    if(sel&&!patch)fprintf(stderr,"[BLOCK_KDK] patch build failed at point %d\n",gfs_vp_region_why);
   }
-  *Hout=H;gfs_vp_step_worst=worst;
+  *Hout=H;gfs_vp_step_worst=gfs_vp_dist_max(worst);
  }else fprintf(stderr,"[BLOCK_KDK_FAIL] t=%.9g H=%.6g ticks done %d of %d reason %d cell %d%s\n",gfs_rk4_context_time,H,ticks,N,why,bad,
    why==3?" (predicted thermal energy not positive)":why==4?" (final thermal energy not positive)":why>=10?" (operator failure code = reason-10)":"");
  if(!ok&&bad>=0)fprintf(stderr,"[BLOCK_KDK_FAIL] cell %d at (%.6g,%.6g) U %.6g -> %.6g\n",bad,cur[bad].x[0],cur[bad].x[1],b[bad].U,cur[bad].U);
@@ -607,7 +611,7 @@ static void gfs_var_adopted_defaults(void){
   {"GFS_VAR_AV_SQUEEZE","2"},{"GFS_FV_CELL_SEARCH_BALL","1"},{"GFS_FV_CELL_SEARCH_LOCALW","1"}};
  for(size_t q=0;q<sizeof(kv)/sizeof(kv[0]);q++)setenv(kv[q][0],kv[q][1],0);
 }
-static double gfs_variational_pressure_native(SimParameters*s){
+static double gfs_variational_pressure_native_body(SimParameters*s){
  gfs_var_adopted_defaults();
  double total_begin=MPI_Wtime();
  const char*ic=getenv("EUNHA_IC"),*dt_env=getenv("GFS_MATERIAL_DT");
@@ -615,7 +619,12 @@ static double gfs_variational_pressure_native(SimParameters*s){
  int rt=ic&&!strcmp(ic,"rt"),kh=ic&&!strcmp(ic,"kh"),sedov=ic&&!strcmp(ic,"sedov2d");
  int cylinder=gfs_material_cylinder_mode();
  const int gresho=ic && !strcmp(ic,"gresho");
- if(!(rt||kh||sedov||gresho||cylinder)||!(cap>0)||NID(s)!=1||GAS_EVOLMETHOD(s)!=3||
+ /* distributed runner (gfs_variational_pressure_dist.inc): every rank runs this with its own particles */
+ gfs_vp_dist_sim=gfs_vp_dist_mode()&&NID(s)>1?s:NULL;
+ if(gfs_vp_dist_sim){gfs_vp_dist_block_free(&gfs_vp_db);
+  if(!kh||cylinder||gfs_vp_block_levels()!=0||gfs_material_diff_enabled()){
+   fprintf(stderr,"[DIST] stage 3a supports the periodic KH box only, with GFS_VAR_BLOCK_KDK=0 and without GFS_MATERIAL_REYNOLDS\n");MPI_Abort(MPI_COMM(s),99);}}
+ if(!(rt||kh||sedov||gresho||cylinder)||!(cap>0)||(NID(s)!=1&&!gfs_vp_dist_sim)||GAS_EVOLMETHOD(s)!=3||
     Xmin_HydroExam(s)!=0||Ymin_HydroExam(s)!=0){
   fprintf(stderr,"[VAR_PRESSURE] unsupported native execution settings\n");MPI_Abort(MPI_COMM(s),99);
  }
@@ -704,7 +713,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
   static double*fs_dye=NULL;  /* tracer values of the stored evaluation (runs with a passive scalar) */
   int fs_hit=0,fs_open=0,fs_stale=0;
   {static int on=-1;if(on<0){const char*e=getenv("GFS_VAR_BLOCK_FSAL");on=!(e&&!strcmp(e,"0"));}
-   if(on&&fs_n==n&&fs_w==w&&fs_t==gfs_rk4_context_time&&gfs_vp_block_levels()>=0&&(!scalar||fs_dye)){
+   if(on&&!gfs_vp_dist_sim&&fs_n==n&&fs_w==w&&fs_t==gfs_rk4_context_time&&gfs_vp_block_levels()>=0&&(!scalar||fs_dye)){
     fs_hit=1;
     /* passive scalar: the host re-derives the tracer from its own update and agrees with the value the closing
      * evaluation saw to 4 ulp (checked by the host at the end of every step); the stored evaluation is taken
@@ -716,7 +725,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
    }
    /* state returned by a step without a closing evaluation and not recognised (reordered by the host): its stored
     * volumes belong to the predicted weights, so the start evaluation below replaces them */
-   if(!fs_hit&&fs_carry&&fs_n==n)fs_stale=1;
+   if(!fs_hit&&fs_carry&&(fs_n==n||gfs_vp_dist_sim))fs_stale=1;      /* distributed runner: the migration changes n and the order */
    fs_n=0;
   }
   int base_ok=fs_hit||((!cylinder||gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))&&gfs_vp_whole_evaluate(w,b,r0,audit));
@@ -733,6 +742,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
   if(cylinder)gfs_var_pressure_boundary_audit(w,boundary);
   double projection=0;
   if(!fs_stale)for(int i=0;i<n;i++)projection=fmax(projection,fabs(b[i].V/p[i].weight_thermal.V-1));
+  projection=gfs_vp_dist_max(projection);
   if(!base_ok||projection>1e-8){
    fprintf(stderr,"[VAR_PRESSURE_INITIAL_REJECT] t=%.17g failure=%d V_projection=%.17g E_projection=%.17Lg; use a certified initial projection or matching checkpoint\n",gfs_rk4_context_time,audit[0].failure,projection,(long double)audit[0].energy-audit[0].potential-inputE);
   }else{
@@ -796,6 +806,7 @@ static double gfs_variational_pressure_native(SimParameters*s){
      const int lazy=ok&&cont&&(!cylinder||contc)&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl);
      if(lazy){
       long double en=0;for(int i=0;i<n;i++)en+=out[i].U+.5L*out[i].m*(out[i].v[0]*out[i].v[0]+out[i].v[1]*out[i].v[1]);
+      en=gfs_vp_dist_sum(en);
       #pragma omp parallel for schedule(static) if(n>4096)
       for(int i=0;i<n;i++)rend[i]=r1[i];
       audit[2]=audit[1];audit[2].energy=(double)en+audit[1].potential;
@@ -1038,4 +1049,14 @@ static double gfs_variational_pressure_native(SimParameters*s){
  gpu_get_context()->tess_faces_on_device=0;
  gfs_var_bound_mask(NULL);gfs_vp_stage_skip=NULL;free(prescribed);
  free(b);free(a);free(out);free(r0);free(r1);free(rend);return h;
+}
+/* The runner reads the box from Xmin/Xmax/Ymin/Ymax_HydroExam. With the replicated view these are the box of the run;
+ * on a rank of the distributed runner they are the domain of that rank: the box of the run is put there for the step. */
+static double gfs_variational_pressure_native(SimParameters*s){
+ if(!(gfs_vp_dist_mode()&&NID(s)>1))return gfs_variational_pressure_native_body(s);
+ const double x0=Xmin_HydroExam(s),x1=Xmax_HydroExam(s),y0=Ymin_HydroExam(s),y1=Ymax_HydroExam(s);
+ Xmin_HydroExam(s)=SIMBOX(s).x.min;Xmax_HydroExam(s)=SIMBOX(s).x.max;Ymin_HydroExam(s)=SIMBOX(s).y.min;Ymax_HydroExam(s)=SIMBOX(s).y.max;
+ const double h=gfs_variational_pressure_native_body(s);
+ Xmin_HydroExam(s)=x0;Xmax_HydroExam(s)=x1;Ymin_HydroExam(s)=y0;Ymax_HydroExam(s)=y1;
+ return h;
 }

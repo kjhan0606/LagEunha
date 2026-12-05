@@ -270,3 +270,164 @@ static void gfs_vp_dist_test(const GfsVarPressureConfig*c,int n,const treevorost
  }
  free(spec);free(pid);free(dd);free(b0);free(r0);free(bd0);free(dr0);
 }
+/* DISTRIBUTED RUNNER, stage 3a (2026-12-06). GFS_VAR_DIST=1 with more than one rank: the runner runs on every rank with
+ * that rank's own particles (no replicated view). Every whole-mesh evaluation is the evaluation of the rank's block:
+ * own particles + the ppadding() halo of the CURRENT state (the own states are written into a copy of the particle
+ * structs, so a halo cell carries its owner's state bitwise, at the position of its image), with the increments of
+ * the closure sweeps exchanged between the ranks. The step bound, the failure flags and the reported sums are reduced
+ * over the ranks; after the step the host migrates the particles (pmigrate). This stage: periodic box, no solid body,
+ * no local-tick patches, no passive scalar. A failure inside one rank's evaluation ends the job (MPI_Abort): the other
+ * ranks would wait in the next exchange (a failure-safe protocol is a later stage). */
+static SimParameters*gfs_vp_dist_sim=NULL;      /* set by the runner in this mode, NULL otherwise */
+static int gfs_vp_dist_mode(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST");v=e&&!strcmp(e,"1");}return v;}
+static int gfs_vp_dist_and(int ok){if(!gfs_vp_dist_sim)return ok;int g=ok?1:0;MPI_Allreduce(MPI_IN_PLACE,&g,1,MPI_INT,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));return g;}
+static double gfs_vp_dist_min(double v){if(gfs_vp_dist_sim)MPI_Allreduce(MPI_IN_PLACE,&v,1,MPI_DOUBLE,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));return v;}
+static double gfs_vp_dist_max(double v){if(gfs_vp_dist_sim)MPI_Allreduce(MPI_IN_PLACE,&v,1,MPI_DOUBLE,MPI_MAX,MPI_COMM(gfs_vp_dist_sim));return v;}
+static long double gfs_vp_dist_sum(long double v){if(gfs_vp_dist_sim)MPI_Allreduce(MPI_IN_PLACE,&v,1,MPI_LONG_DOUBLE,MPI_SUM,MPI_COMM(gfs_vp_dist_sim));return v;}
+/* The block of a step. ppadding() selects by the boxes and deletes copies inside the own box, so it needs every particle
+ * inside its owner's box: true at the start of a step (after the migration), not after a drift. The block of a rank is
+ * therefore built once per call of the runner, at its first evaluation, and kept for the step: every later evaluation
+ * fetches the current states of its halo copies from their owners by id (the owner of a copy = the rank whose box held
+ * it at the build), and every slot is placed at the image of its particle nearest to the position it had at the build
+ * (continuous through the periodic wrap of the drift). */
+typedef struct{
+ int active,n,npad;double h;
+ GfsVpRegion R;GfsVpHaloPlan sweep;
+ long long*lid;double(*xb)[2];int*src;GfsVarPressureState*loc;      /* per local entry: id, build position, own particle it images (-1: fetched) */
+ int*fscnt,*fsdsp,*frcnt,*frdsp,*fsidx,*fridx,fnsend,fnrecv;GfsVarPressureState*fsbuf,*frbuf;
+ double tb[4];long builds;
+}GfsVpDistBlock;
+static GfsVpDistBlock gfs_vp_db;
+static void gfs_vp_dist_block_free(GfsVpDistBlock*B){
+ gfs_vp_region_free(&B->R);gfs_vp_halo_plan_free(&B->sweep);free(B->lid);free(B->xb);free(B->src);free(B->loc);
+ free(B->fscnt);free(B->fsdsp);free(B->frcnt);free(B->frdsp);free(B->fsidx);free(B->fridx);free(B->fsbuf);free(B->frbuf);
+ const long nb=B->builds;double tb[4];memcpy(tb,B->tb,sizeof(tb));memset(B,0,sizeof(*B));B->builds=nb;memcpy(B->tb,tb,sizeof(tb));
+}
+static double gfs_vp_dist_image(double x,double xb,double L){return x+L*round((xb-x)/L);}
+static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*st,MPI_Comm comm){
+ SimParameters*s=gfs_vp_dist_sim;int rank=0,ranks=1;MPI_Comm_rank(comm,&rank);MPI_Comm_size(comm,&ranks);
+ static double wsp=-1,dsp=3;
+ if(wsp<0){const char*e=getenv("GFS_VAR_DIST_HALO");wsp=e?atof(e):10;const char*cm=e?strchr(e,','):NULL;if(cm)dsp=atof(cm+1);if(!(wsp>dsp)){wsp=10;dsp=3;}}
+ gfs_vp_dist_block_free(B);
+ long long nl0=n,ntot=0;MPI_Allreduce(&nl0,&ntot,1,MPI_LONG_LONG,MPI_SUM,comm);
+ const double h=sqrt(c->L[0]*c->L[1]/(double)ntot),W=wsp*h,dm=(wsp-dsp)*h;B->h=h;
+ const size_t ns=TVORORK4_DDINFO(s)[0].n_size;
+ char*tmp=malloc((size_t)(n>0?n:1)*ns);if(!tmp)MPI_Abort(comm,99);
+ memcpy(tmp,VORORK4_TBP(s),(size_t)n*ns);
+ for(int i=0;i<n;i++){treevorostressrk4particletype*q=(treevorostressrk4particletype*)(tmp+(size_t)i*ns);
+  q->x=st[i].x[0];q->y=st[i].x[1];q->vx=st[i].v[0];q->vy=st[i].v[1];q->mass=st[i].m;
+  q->weight.W=st[i].W;q->weight_thermal.U=st[i].U;q->weight_thermal.V=st[i].V;q->stress.K=st[i].K;}
+ /* the boxes of the run (static recursive multi-section: pivots and boxes agree); every own particle must be inside */
+ const int nd=NDDINFO(s)>0?NDDINFO(s):1;const BoxMinMax box=TVORORK4_DDINFO(s)[nd-1].lgroup.xyz;
+ const double lo[2]={box.xmin,box.ymin},hi[2]={box.xmax,box.ymax},mybox[4]={box.xmin,box.ymin,box.xmax,box.ymax};
+ {long out=0;for(int i=0;i<n;i++)if(!(st[i].x[0]>=lo[0]&&st[i].x[0]<hi[0]&&st[i].x[1]>=lo[1]&&st[i].x[1]<hi[1]))out++;
+  long tot=0;MPI_Allreduce(&out,&tot,1,MPI_LONG,MPI_SUM,comm);
+  if(tot){if(rank==0)fprintf(stderr,"[DIST] %ld particles outside the box of their owner at the start of the step (migration missing?)\n",tot);MPI_Abort(comm,99);}}
+ const double t0=MPI_Wtime();
+ void*pad=NULL;ptrdiff_t npad_=0;
+ ppadding(tmp,n,&pad,&npad_,TVORORK4_DDINFO(s),NDDINFO(s),SIMBOX(s),(postype)W,&GRIDINFO(s),2);
+ const double t1=MPI_Wtime();
+ const int npad=(int)npad_,nl=n+npad;B->n=n;B->npad=npad;
+ B->lid=malloc((size_t)nl*sizeof(long long));B->xb=malloc((size_t)nl*sizeof(*B->xb));B->src=malloc((size_t)nl*sizeof(int));B->loc=malloc((size_t)nl*sizeof(*B->loc));
+ if(!B->lid||!B->xb||!B->src||!B->loc)MPI_Abort(comm,99);
+ for(int i=0;i<n;i++){B->loc[i]=st[i];B->lid[i]=(long long)PINDX((treevorostressrk4particletype*)(tmp+(size_t)i*ns));B->src[i]=i;}
+ for(int k=0;k<npad;k++){const treevorostressrk4particletype*q=(const treevorostressrk4particletype*)((const char*)pad+(size_t)k*ns);
+  GfsVarPressureState t={{q->x,q->y},{q->vx,q->vy},q->mass,q->stress.K,q->weight.W,q->weight_thermal.V,q->weight_thermal.U,0};
+  t.fraction=t.W;t.fraction_valid=1;B->loc[n+k]=t;B->lid[n+k]=(long long)PINDX(q);B->src[n+k]=-1;}
+ for(int k=0;k<nl;k++){B->xb[k][0]=B->loc[k].x[0];B->xb[k][1]=B->loc[k].x[1];if(!(B->loc[k].P>0))B->loc[k].P=(c->gamma-1)*B->loc[k].U/B->loc[k].V;}
+ my_free(pad);free(tmp);
+ {GfsVpDistKey*own=malloc((size_t)(n>0?n:1)*sizeof(*own));if(!own)MPI_Abort(comm,99);
+  for(int i=0;i<n;i++)own[i]=(GfsVpDistKey){B->lid[i],i};qsort(own,n,sizeof(*own),gfs_vp_dist_key_order);
+  for(int k=n;k<nl;k++){const GfsVpDistKey key={B->lid[k],0};const GfsVpDistKey*f=bsearch(&key,own,n,sizeof(*own),gfs_vp_dist_id_only);B->src[k]=f?f->k:-1;}
+  free(own);}
+ int count[3];gfs_vp_region_re=0;gfs_vp_region_dye=NULL;
+ const int built=gfs_vp_dist_block_build(&B->R,c,n,npad,B->loc,B->lid,lo,hi,dm,h,count);
+ if(!gfs_vp_dist_and(built)){fprintf(stderr,"[DIST] rank %d: block build %s (where %d)\n",rank,built?"ok, another rank failed":"failed",gfs_vp_region_why);MPI_Abort(comm,99);}
+ for(int q=0;q<n;q++)if(B->R.cell[q]!=q||B->R.depth[q]!=0){fprintf(stderr,"[DIST] rank %d: own slot order\n",rank);MPI_Abort(comm,99);}
+ if(gfs_vp_halo_plan_build(&B->sweep,comm,&B->R,n,B->lid,B->loc,c->L,mybox)){if(rank==0)fprintf(stderr,"[DIST] halo requests without an owner\n");MPI_Abort(comm,99);}
+ /* fetch plan: every copy that is not an image of an own particle, from the rank whose box holds it */
+ {double*boxes=malloc((size_t)4*ranks*sizeof(double));if(!boxes)MPI_Abort(comm,99);
+  MPI_Allgather(mybox,4,MPI_DOUBLE,boxes,4,MPI_DOUBLE,comm);
+  B->frcnt=calloc((size_t)ranks,sizeof(int));B->frdsp=calloc((size_t)ranks,sizeof(int));B->fscnt=calloc((size_t)ranks,sizeof(int));B->fsdsp=calloc((size_t)ranks,sizeof(int));
+  int*ow=malloc((size_t)(npad>0?npad:1)*sizeof(int));B->fridx=malloc((size_t)(npad>0?npad:1)*sizeof(int));long long*ids=malloc((size_t)(npad>0?npad:1)*sizeof(long long));
+  if(!B->frcnt||!B->frdsp||!B->fscnt||!B->fsdsp||!ow||!B->fridx||!ids)MPI_Abort(comm,99);
+  long bad=0;int m=0;
+  for(int k=n;k<nl;k++){if(B->src[k]>=0){ow[k-n]=-1;continue;}
+   const double x=gfs_vp_dist_wrap(B->xb[k][0],c->L[0]),y=gfs_vp_dist_wrap(B->xb[k][1],c->L[1]);int o=-1;
+   for(int r=0;r<ranks&&o<0;r++)if(boxes[4*r]<=x&&x<boxes[4*r+2]&&boxes[4*r+1]<=y&&y<boxes[4*r+3])o=r;
+   if(o<0||o==rank){bad++;o=rank==0?1:0;}
+   ow[k-n]=o;B->frcnt[o]++;m++;}
+  for(int r=1;r<ranks;r++)B->frdsp[r]=B->frdsp[r-1]+B->frcnt[r-1];
+  {int*at=malloc((size_t)ranks*sizeof(int));if(!at)MPI_Abort(comm,99);memcpy(at,B->frdsp,(size_t)ranks*sizeof(int));
+   for(int k=n;k<nl;k++){const int o=ow[k-n];if(o<0)continue;const int t=at[o]++;B->fridx[t]=k;ids[t]=B->lid[k];}free(at);}
+  B->fnrecv=m;
+  MPI_Alltoall(B->frcnt,1,MPI_INT,B->fscnt,1,MPI_INT,comm);
+  for(int r=1;r<ranks;r++)B->fsdsp[r]=B->fsdsp[r-1]+B->fscnt[r-1];
+  B->fnsend=B->fsdsp[ranks-1]+B->fscnt[ranks-1];
+  long long*sid=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(long long));B->fsidx=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(int));
+  B->fsbuf=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(GfsVarPressureState));B->frbuf=malloc((size_t)(B->fnrecv>0?B->fnrecv:1)*sizeof(GfsVarPressureState));
+  if(!sid||!B->fsidx||!B->fsbuf||!B->frbuf)MPI_Abort(comm,99);
+  MPI_Alltoallv(ids,B->frcnt,B->frdsp,MPI_LONG_LONG,sid,B->fscnt,B->fsdsp,MPI_LONG_LONG,comm);
+  GfsVpDistKey*own=malloc((size_t)(n>0?n:1)*sizeof(*own));if(!own)MPI_Abort(comm,99);
+  for(int i=0;i<n;i++)own[i]=(GfsVpDistKey){B->lid[i],i};qsort(own,n,sizeof(*own),gfs_vp_dist_key_order);
+  for(int k=0;k<B->fnsend;k++){const GfsVpDistKey key={sid[k],0};const GfsVpDistKey*f=bsearch(&key,own,n,sizeof(*own),gfs_vp_dist_id_only);
+   if(f)B->fsidx[k]=f->k;else{B->fsidx[k]=0;bad++;}}
+  long tot=0;MPI_Allreduce(&bad,&tot,1,MPI_LONG,MPI_SUM,comm);
+  if(tot){if(rank==0)fprintf(stderr,"[DIST] %ld fetch requests without an owner\n",tot);MPI_Abort(comm,99);}
+  /* the counts of the Alltoallv of states are in bytes */
+  for(int r=0;r<ranks;r++){B->fscnt[r]*=(int)sizeof(GfsVarPressureState);B->fsdsp[r]*=(int)sizeof(GfsVarPressureState);B->frcnt[r]*=(int)sizeof(GfsVarPressureState);B->frdsp[r]*=(int)sizeof(GfsVarPressureState);}
+  free(boxes);free(ow);free(ids);free(sid);free(own);}
+ const double t2=MPI_Wtime();
+ B->tb[0]+=t1-t0;B->tb[1]+=t2-t1;B->builds++;B->active=1;
+ static long told=0;
+ if(rank==0&&told++%20==0){long long cnt[5]={n,npad,count[0],count[1],count[2]},cs[5];MPI_Reduce(MPI_IN_PLACE,cnt,5,MPI_LONG_LONG,MPI_SUM,0,comm);memcpy(cs,cnt,sizeof(cs));
+  fprintf(stderr,"[DIST] block of the step (build %ld): halo %.3g spacings (material %.3g); own %lld, halo copies %lld = material %lld + alias %lld + samples %lld; ppadding %.4f s, block + plans %.4f s\n",
+   B->builds,wsp,wsp-dsp,cs[0],cs[1],cs[2],cs[3],cs[4],t1-t0,t2-t1);}
+ else if(rank!=0&&(told++%20==0)){long long cnt[5]={n,npad,count[0],count[1],count[2]};MPI_Reduce(cnt,NULL,5,MPI_LONG_LONG,MPI_SUM,0,comm);}
+}
+static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st,GfsVarPressureRate*r,GfsVarPressureAudit*a){
+ SimParameters*s=gfs_vp_dist_sim;const GfsVarPressureConfig*c=gfs_vp_mb_c;const int n=gfs_vp_mb_n;const MPI_Comm comm=MPI_COMM(s);
+ int rank=0;MPI_Comm_rank(comm,&rank);(void)s;
+ GfsVpDistBlock*B=&gfs_vp_db;
+ static long calls=0;static double tsum[4]={0};
+ const double t0=MPI_Wtime();
+ if(!B->active||B->n!=n)gfs_vp_dist_build(B,c,n,st,comm);
+ memset(a,0,sizeof(*a));a->dt=HUGE_VAL;
+ /* current states: own particles and their images directly, the other copies from their owners */
+ for(int k=0;k<B->fnsend;k++)B->fsbuf[k]=st[B->fsidx[k]];
+ MPI_Alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
+ const int nl=B->n+B->npad;
+ for(int k=0;k<nl;k++)if(B->src[k]>=0)B->loc[k]=st[B->src[k]];
+ for(int t=0;t<B->fnrecv;t++)B->loc[B->fridx[t]]=B->frbuf[t];
+ for(int k=0;k<nl;k++){GfsVarPressureState*q=B->loc+k;
+  for(int d=0;d<2;d++)q->x[d]=gfs_vp_dist_image(q->x[d],B->xb[k][d],c->L[d]);
+  if(!(q->P>0))q->P=(c->gamma-1)*q->U/q->V;}
+ const double t1=MPI_Wtime();
+ GfsVpRegion*R=&B->R;
+ unsigned char*skip=malloc((size_t)R->nr),*ownm=malloc((size_t)R->nr);double*bd=malloc((size_t)R->nr*sizeof(double)),*sg=malloc((size_t)R->nr*sizeof(double));
+ if(!skip||!ownm||!bd||!sg)MPI_Abort(comm,99);
+ for(int q=0;q<R->nr;q++){skip[q]=(unsigned char)(R->depth[q]!=0);ownm[q]=(unsigned char)(R->depth[q]==0);}
+ const double ex0=B->sweep.seconds;
+ gfs_var_slow_bound_set(HUGE_VAL);gfs_var_bound_mask(skip);
+ gfs_var_halo_sync(gfs_vp_halo_sync_cb,&B->sweep);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,ownm);
+ const int ok=gfs_vp_region_evaluate(R,c,B->loc,gfs_var_face_horizon_get(w));
+ gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);
+ if(!ok){fprintf(stderr,"[DIST] rank %d: block evaluation failed, failure %d (the job stops: the other ranks would wait in the exchange)\n",rank,R->audit.failure);MPI_Abort(comm,99);}
+ const double t2=MPI_Wtime();
+ if(!gfs_var_cell_bounds(R->w,bd)||!gfs_var_cell_signal(R->w,sg)){fprintf(stderr,"[DIST] rank %d: cell bounds\n",rank);MPI_Abort(comm,99);}
+ long double en=0;
+ for(int i=0;i<n;i++){const double x0=st[i].x[0],x1=st[i].x[1];st[i]=B->loc[i];st[i].x[0]=x0;st[i].x[1]=x1;r[i]=R->r[i];
+  en+=st[i].U+.5L*st[i].m*(st[i].v[0]*st[i].v[0]+st[i].v[1]*st[i].v[1]);}
+ const int imp=gfs_var_cell_arrays_import(w,bd,sg);
+ double v2[2]={R->audit.dt,gfs_var_slow_bound()};MPI_Allreduce(MPI_IN_PLACE,v2,2,MPI_DOUBLE,MPI_MIN,comm);
+ gfs_var_slow_bound_set(v2[1]);
+ a->dt=v2[0];a->energy=(double)gfs_vp_dist_sum(en);a->failure=0;
+ const int all=gfs_vp_dist_and(imp);
+ const double t3=MPI_Wtime();
+ tsum[0]+=t1-t0;tsum[1]+=t2-t1;tsum[2]+=t3-t2;tsum[3]+=B->sweep.seconds-ex0;
+ if(rank==0&&(calls++%20==0))fprintf(stderr,"[DIST] evaluation %ld (blocks built %ld): sums over the evaluations: build + fetch %.2f s (ppadding %.2f, block + plans %.2f), evaluate %.2f s (sweep exchange %.2f s), rest %.2f s\n",
+  calls,B->builds,tsum[0],B->tb[0],B->tb[1],tsum[1],tsum[3],tsum[2]);
+ free(skip);free(ownm);free(bd);free(sg);
+ if(!all)MPI_Abort(comm,99);
+ return 1;
+}
