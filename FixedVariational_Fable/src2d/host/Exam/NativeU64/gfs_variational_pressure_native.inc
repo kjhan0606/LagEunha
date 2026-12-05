@@ -374,6 +374,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   }
   if(gfs_vp_dist_sim){      /* distributed runner: patches only if every rank built its own or has no seed */
    int st[2]={ns==0||patch,patch},g[2];MPI_Allreduce(st,g,1,MPI_INT,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));MPI_Allreduce(st+1,g+1,1,MPI_INT,MPI_MAX,MPI_COMM(gfs_vp_dist_sim));
+   {static long used=0,across=0;if(g[0]&&g[1])used++;else if(g[1])across++;
+    if((used+across)%20==1&&g[1]){int rk=0;MPI_Comm_rank(MPI_COMM(gfs_vp_dist_sim),&rk);if(rk==0)fprintf(stderr,"[DIST] macro steps with patches inside the ranks %ld, with a patch across ranks (whole-mesh ticks) %ld\n",used,across);}}
    if(!(g[0]&&g[1])){if(patch){gfs_vp_region_free(&R);free(held);held=NULL;free(slow);slow=NULL;nfresh=0;gfs_var_cell_bounds_set(w,bound);}patch=0;for(int i=0;i<n;i++)lev[i]=0;}
    else if(!patch){held=malloc((size_t)n);slow=calloc((size_t)n,sizeof(*slow));if(!held||!slow){fprintf(stderr,"[DIST] memory\n");MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);}
     for(int i=0;i<n;i++){held[i]=1;lev[i]=0;}memset(&R,0,sizeof(R));patch=1;}      /* no seed here: every cell held, empty patch */
@@ -667,8 +669,8 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  /* distributed runner (gfs_variational_pressure_dist.inc): every rank runs this with its own particles */
  gfs_vp_dist_sim=gfs_vp_dist_mode()&&NID(s)>1?s:NULL;
  if(gfs_vp_dist_sim){gfs_vp_dist_block_free(&gfs_vp_db);
-  if(!kh||cylinder||gfs_material_diff_enabled()){
-   fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box without GFS_MATERIAL_REYNOLDS (stage 4.1)\n");MPI_Abort(MPI_COMM(s),99);}}
+  if(!kh||cylinder){
+   fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box (stage 5)\n");MPI_Abort(MPI_COMM(s),99);}}
  if(!(rt||kh||sedov||gresho||cylinder)||!(cap>0)||(NID(s)!=1&&!gfs_vp_dist_sim)||GAS_EVOLMETHOD(s)!=3||
     Xmin_HydroExam(s)!=0||Ymin_HydroExam(s)!=0){
   fprintf(stderr,"[VAR_PRESSURE] unsupported native execution settings\n");MPI_Abort(MPI_COMM(s),99);
@@ -683,6 +685,17 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
     if(!data||!ids)MPI_Abort(MPI_COMM(s),99);
     double *m=data,*y=m+n;dye_initial=y+n;dc=dye_initial+n;dye_stage=dc+n;
     for(int i=0;i<n;i++){ids[i]=PINDX(p+i);m[i]=p[i].mass;y[i]=p[i].y;}
+    if(gfs_vp_dist_mode()&&NID(s)>1){      /* distributed runner: the dye table of the module holds every particle on every rank
+                                             * (as with the replicated view; the snapshot of the host reads it by id); begun once */
+     static int begun=0;
+     if(!begun){begun=1;int nr=NID(s),*cnt=malloc((size_t)nr*sizeof(int)),*off=malloc((size_t)nr*sizeof(int));long tot=0;
+      MPI_Allgather(&n,1,MPI_INT,cnt,1,MPI_INT,MPI_COMM(s));for(int r=0;r<nr;r++){off[r]=(int)tot;tot+=cnt[r];}
+      int64_t*ai=malloc((size_t)tot*sizeof(int64_t));double*am=malloc((size_t)tot*sizeof(double)),*ay=malloc((size_t)tot*sizeof(double));
+      if(!cnt||!off||!ai||!am||!ay)MPI_Abort(MPI_COMM(s),99);
+      MPI_Allgatherv(ids,n,MPI_INT64_T,ai,cnt,off,MPI_INT64_T,MPI_COMM(s));MPI_Allgatherv(m,n,MPI_DOUBLE,am,cnt,off,MPI_DOUBLE,MPI_COMM(s));MPI_Allgatherv(y,n,MPI_DOUBLE,ay,cnt,off,MPI_DOUBLE,MPI_COMM(s));
+      if(!gfs_material_dye_begin((int)tot,ai,am,ay,gfs_rk4_context_time))MPI_Abort(MPI_COMM(s),99);
+      free(cnt);free(off);free(ai);free(am);free(ay);}
+    }else
     if(!gfs_material_dye_begin(n,ids,m,y,gfs_rk4_context_time))MPI_Abort(MPI_COMM(s),99);
     {int bad=0;
      #pragma omp parallel for schedule(static) reduction(|:bad) if(n>4096)
@@ -1064,6 +1077,15 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
     gfs_material_mpi_bcast(dc,(size_t)n*sizeof(double));
     gfs_material_mpi_bcast(dye_stage,(size_t)n*sizeof(double));
     gfs_material_dye_dt=h;gfs_material_dye_zero_rates();
+    if(gfs_vp_dist_sim){      /* distributed runner: the rates of every particle to every rank, so that the tables stay equal */
+     int nr=NID(s),*cnt=malloc((size_t)nr*sizeof(int)),*off=malloc((size_t)nr*sizeof(int));long tot=0;
+     MPI_Allgather(&n,1,MPI_INT,cnt,1,MPI_INT,MPI_COMM(s));for(int r=0;r<nr;r++){off[r]=(int)tot;tot+=cnt[r];}
+     int64_t*ai=malloc((size_t)tot*sizeof(int64_t));double*ar=malloc((size_t)tot*sizeof(double));
+     if(!cnt||!off||!ai||!ar)MPI_Abort(MPI_COMM(s),99);
+     MPI_Allgatherv(ids,n,MPI_INT64_T,ai,cnt,off,MPI_INT64_T,MPI_COMM(s));MPI_Allgatherv(dc,n,MPI_DOUBLE,ar,cnt,off,MPI_DOUBLE,MPI_COMM(s));
+     int bad=0;for(long k=0;k<tot;k++)if(!gfs_material_dye_set_rate(ai[k],ar[k]))bad=1;
+     free(cnt);free(off);free(ai);free(ar);if(bad)MPI_Abort(MPI_COMM(s),99);
+    }else
     {int bad=0;
      #pragma omp parallel for schedule(static) reduction(|:bad) if(n>4096)
      for(int i=0;i<n;i++)if(!gfs_material_dye_set_rate(ids[i],dc[i]))bad=1;
@@ -1078,7 +1100,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
            fabs(cnew-dye_stage[i])>4*DBL_EPSILON)bad=1;
      }
      if(bad)MPI_Abort(MPI_COMM(s),99);}
-    gfs_material_dye_accept(gfs_rk4_context_time+h,root);
+    gfs_material_dye_accept(gfs_rk4_context_time+h,root&&MYID(s)==0);
     free(ids);free(data);
  }
  gfs_material_mpi_bcast(out,(size_t)n*sizeof(*out));gfs_material_mpi_bcast(rend,(size_t)n*sizeof(*rend));

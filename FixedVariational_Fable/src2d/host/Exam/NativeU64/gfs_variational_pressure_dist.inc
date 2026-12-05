@@ -292,6 +292,7 @@ static long double gfs_vp_dist_sum(long double v){if(gfs_vp_dist_sim)MPI_Allredu
  * (continuous through the periodic wrap of the drift). */
 typedef struct{
  int active,n,npad;double h;
+ double*dye,*dye_own,*dsbuf,*drbuf,*drate;      /* passive scalar: per local entry, own values, fetch buffers, rates of the region */
  GfsVpRegion R;GfsVpHaloPlan sweep;
  long long*lid;double(*xb)[2];int*src;GfsVarPressureState*loc;      /* per local entry: id, build position, own particle it images (-1: fetched) */
  int*fscnt,*fsdsp,*frcnt,*frdsp,*fsidx,*fridx,fnsend,fnrecv;GfsVarPressureState*fsbuf,*frbuf;
@@ -301,6 +302,7 @@ static GfsVpDistBlock gfs_vp_db;
 static void gfs_vp_dist_block_free(GfsVpDistBlock*B){
  gfs_vp_region_free(&B->R);gfs_vp_halo_plan_free(&B->sweep);free(B->lid);free(B->xb);free(B->src);free(B->loc);
  free(B->fscnt);free(B->fsdsp);free(B->frcnt);free(B->frdsp);free(B->fsidx);free(B->fridx);free(B->fsbuf);free(B->frbuf);
+ free(B->dye);free(B->dye_own);free(B->dsbuf);free(B->drbuf);free(B->drate);
  const long nb=B->builds;double tb[4];memcpy(tb,B->tb,sizeof(tb));memset(B,0,sizeof(*B));B->builds=nb;memcpy(B->tb,tb,sizeof(tb));
 }
 static double gfs_vp_dist_image(double x,double xb,double L){return x+L*round((xb-x)/L);}
@@ -340,8 +342,8 @@ static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int 
   for(int i=0;i<n;i++)own[i]=(GfsVpDistKey){B->lid[i],i};qsort(own,n,sizeof(*own),gfs_vp_dist_key_order);
   for(int k=n;k<nl;k++){const GfsVpDistKey key={B->lid[k],0};const GfsVpDistKey*f=bsearch(&key,own,n,sizeof(*own),gfs_vp_dist_id_only);B->src[k]=f?f->k:-1;}
   free(own);}
- int count[3];gfs_vp_region_re=0;gfs_vp_region_dye=NULL;
- const int built=gfs_vp_dist_block_build(&B->R,c,n,npad,B->loc,B->lid,lo,hi,dm,h,count);
+ int count[3];gfs_vp_region_re=gfs_vp_mb_scalar;gfs_vp_region_dye=NULL;      /* passive scalar: the block carries the GFS_MATERIAL_REYNOLDS physics */
+ const int built=gfs_vp_dist_block_build(&B->R,c,n,npad,B->loc,B->lid,lo,hi,dm,h,count);gfs_vp_region_re=0;
  if(!gfs_vp_dist_and(built)){fprintf(stderr,"[DIST] rank %d: block build %s (where %d)\n",rank,built?"ok, another rank failed":"failed",gfs_vp_region_why);MPI_Abort(comm,99);}
  for(int q=0;q<n;q++)if(B->R.cell[q]!=q||B->R.depth[q]!=0){fprintf(stderr,"[DIST] rank %d: own slot order\n",rank);MPI_Abort(comm,99);}
  if(gfs_vp_halo_plan_build(&B->sweep,comm,&B->R,n,B->lid,B->loc,c->L,mybox)){if(rank==0)fprintf(stderr,"[DIST] halo requests without an owner\n");MPI_Abort(comm,99);}
@@ -377,6 +379,9 @@ static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int 
   /* the counts of the Alltoallv of states are in bytes */
   for(int r=0;r<ranks;r++){B->fscnt[r]*=(int)sizeof(GfsVarPressureState);B->fsdsp[r]*=(int)sizeof(GfsVarPressureState);B->frcnt[r]*=(int)sizeof(GfsVarPressureState);B->frdsp[r]*=(int)sizeof(GfsVarPressureState);}
   free(boxes);free(ow);free(ids);free(sid);free(own);}
+ if(gfs_vp_mb_scalar){B->dye=calloc((size_t)nl,sizeof(double));B->dye_own=calloc((size_t)(n>0?n:1),sizeof(double));
+  B->dsbuf=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(double));B->drbuf=malloc((size_t)(B->fnrecv>0?B->fnrecv:1)*sizeof(double));B->drate=malloc((size_t)(B->R.nr>0?B->R.nr:1)*sizeof(double));
+  if(!B->dye||!B->dye_own||!B->dsbuf||!B->drbuf||!B->drate)MPI_Abort(comm,99);}
  const double t2=MPI_Wtime();
  B->tb[0]+=t1-t0;B->tb[1]+=t2-t1;B->builds++;B->active=1;
  static long told=0;
@@ -402,6 +407,17 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  for(int k=0;k<nl;k++){GfsVarPressureState*q=B->loc+k;
   for(int d=0;d<2;d++)q->x[d]=gfs_vp_dist_image(q->x[d],B->xb[k][d],c->L[d]);
   if(!(q->P>0))q->P=(c->gamma-1)*q->U/q->V;}
+ if(gfs_vp_mb_scalar){      /* the tracer value the owner hands to its evaluation (start or predicted), for every copy */
+  if(!gfs_var_pressure_get_dye(w,B->dye_own)){fprintf(stderr,"[DIST] rank %d: dye of the own cells\n",rank);MPI_Abort(comm,99);}
+  const int ns=(int)sizeof(GfsVarPressureState),nr=gfs_material_mpi_ranks()>0?gfs_material_mpi_ranks():(int)NID(s);(void)nr;
+  int ranks=1;MPI_Comm_size(comm,&ranks);
+  int*sc=malloc((size_t)ranks*4*sizeof(int));if(!sc)MPI_Abort(comm,99);
+  for(int r=0;r<ranks;r++){sc[r]=B->fscnt[r]/ns;sc[ranks+r]=B->fsdsp[r]/ns;sc[2*ranks+r]=B->frcnt[r]/ns;sc[3*ranks+r]=B->frdsp[r]/ns;}
+  for(int k=0;k<B->fnsend;k++)B->dsbuf[k]=B->dye_own[B->fsidx[k]];
+  MPI_Alltoallv(B->dsbuf,sc,sc+ranks,MPI_DOUBLE,B->drbuf,sc+2*ranks,sc+3*ranks,MPI_DOUBLE,comm);free(sc);
+  for(int k=0;k<nl;k++)if(B->src[k]>=0)B->dye[k]=B->dye_own[B->src[k]];
+  for(int t=0;t<B->fnrecv;t++)B->dye[B->fridx[t]]=B->drbuf[t];
+  gfs_vp_region_dye=B->dye;}
  const double t1=MPI_Wtime();
  GfsVpRegion*R=&B->R;
  unsigned char*skip=malloc((size_t)R->nr),*ownm=malloc((size_t)R->nr);double*bd=malloc((size_t)R->nr*sizeof(double)),*sg=malloc((size_t)R->nr*sizeof(double));
@@ -411,8 +427,9 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  gfs_var_slow_bound_set(HUGE_VAL);gfs_var_bound_mask(skip);
  gfs_var_halo_sync(gfs_vp_halo_sync_cb,&B->sweep);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,ownm);
  const int ok=gfs_vp_region_evaluate(R,c,B->loc,gfs_var_face_horizon_get(w));
- gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);
+ gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);gfs_vp_region_dye=NULL;
  if(!ok){fprintf(stderr,"[DIST] rank %d: block evaluation failed, failure %d (the job stops: the other ranks would wait in the exchange)\n",rank,R->audit.failure);MPI_Abort(comm,99);}
+ if(gfs_vp_mb_scalar&&!(gfs_var_pressure_get_dye_rate(R->w,B->drate)&&gfs_var_pressure_set_dye_rate(w,B->drate))){fprintf(stderr,"[DIST] rank %d: dye rate\n",rank);MPI_Abort(comm,99);}
  const double t2=MPI_Wtime();
  if(!gfs_var_cell_bounds(R->w,bd)||!gfs_var_cell_signal(R->w,sg)){fprintf(stderr,"[DIST] rank %d: cell bounds\n",rank);MPI_Abort(comm,99);}
  long double en=0;
