@@ -174,6 +174,11 @@ static double gfs_vp_step_worst=0;      /* largest (own step)/(bound measured at
  * impulse that the wall receives, -sum m (v+ - v-), per macro step ([WALL_CONTACT], with GFS_VAR_WALL_FORCE). */
 static double gfs_vp_contact_imp[2]={0,0};static long gfs_vp_contact_n=0;
 static int gfs_vp_contact_elastic(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_CONTACT_ELASTIC");v=e&&!strcmp(e,"1");}return v;}
+#define GFS_VP_CYL_SKIP2 ((.5+1e-9)*(.5+1e-9))
+static int gfs_vp_cylinder_contact_elastic(double*x,double*y,double*vx,double*vy);
+/* contact of generator i at tick k (v214: shared by the tick loop and the replay of the lazy held cells); returns 0, or
+ * the failure code (7: contact routine failed, 3: thermal energy not positive) */
+static int gfs_vp_tick_contact(int elastic,int i,int k,int heldi,double hf,const double*hi,GfsVarPressureState*cur,double (*vh)[2],double (*ah)[2],double*Ust,const double*eprev);
 static int gfs_vp_cylinder_contact_elastic(double*x,double*y,double*vx,double*vy){
  if(!isfinite(*x)||!isfinite(*y)||!isfinite(*vx)||!isfinite(*vy))return 0;
  if(gfs_fixed_cylinder_outside_box(*x,*y))return 1;
@@ -188,6 +193,33 @@ static int gfs_vp_cylinder_contact_elastic(double*x,double*y,double*vx,double*vy
   else *y=nextafter(*y,n[1]>0?HUGE_VAL:-HUGE_VAL);
  }
  return gfs_fixed_cylinder_gap(*x,*y,&q,qn)>=0;
+}
+static int gfs_vp_tick_contact(int elastic,int i,int k,int heldi,double hf,const double*hi,GfsVarPressureState*cur,double (*vh)[2],double (*ah)[2],double*Ust,const double*eprev){
+ /* 2026-12-06 (v213): a generator outside the circle through the polygon vertices (radius 0.5 about (2.5, 2)) with a
+  * margin of 1e-9 is outside the convex polygon, where the contact routine returns without a change: skip the call */
+ {const double dx=cur[i].x[0]-2.5,dy=cur[i].x[1]-2.,r2=dx*dx+dy*dy;
+  if(r2>GFS_VP_CYL_SKIP2&&r2<HUGE_VAL&&isfinite(vh[i][0])&&isfinite(vh[i][1]))return 0;}
+ const double before=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1]),v0[2]={vh[i][0],vh[i][1]};
+ if(!(elastic?gfs_vp_cylinder_contact_elastic:gfs_fixed_cylinder_contact)(&cur[i].x[0],&cur[i].x[1],&vh[i][0],&vh[i][1]))return 7;
+ if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){gfs_vp_contact_n++;for(int d=0;d<2;d++)gfs_vp_contact_imp[d]-=cur[i].m*(vh[i][d]-v0[d]);}
+ const double de=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1])-before;
+ if(elastic){if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){Ust[i]-=de;      /* de = 0 up to rounding */
+   const double tau=(heldi?k:1)*hf-.5*hi[i];for(int d=0;d<2;d++)cur[i].v[d]=vh[i][d]+ah[i][d]*tau;cur[i].U=(heldi?cur[i].U-de:Ust[i]+.5*hf*eprev[i]);
+   if(!(cur[i].U>0))return 3;}}
+ else if(de!=0){Ust[i]-=de;cur[i].U=Ust[i]+.5*hf*eprev[i];for(int d=0;d<2;d++)cur[i].v[d]=vh[i][d]+.5*hf*ah[i][d];
+  if(!(cur[i].U>0))return 3;}
+ return 0;
+}
+/* v215: a lazy held cell whose ticks 1..N-1 cannot wrap (periodic), bounce (reflecting wall) or touch the body (the
+ * travel H|v| plus a slack of 1e-9 for the rounding of the N additions keeps it inside [0, 0.999 L), (0, L) and outside
+ * the circle of the contact skip) replays only the additions of its drift and the checks of its predicted U and W */
+static int gfs_vp_replay_fast(const GfsVarPressureConfig*c,int cyl,const double x[2],const double v[2],double H){
+ if(!isfinite(v[0])||!isfinite(v[1])||!isfinite(x[0])||!isfinite(x[1]))return 0;
+ for(int d=0;d<2;d++){const double r=H*fabs(v[d])+1e-9,L=c->L[d];
+  if(c->bc[d]==0){if(!(x[d]-r>=0&&x[d]+r<.999*L))return 0;}
+  else if(c->bc[d]==1){if(!(x[d]-r>0&&x[d]+r<L))return 0;}}
+ if(cyl){const double dx=x[0]-2.5,dy=x[1]-2.;if(!(sqrt(dx*dx+dy*dy)-H*hypot(v[0],v[1])-1e-9>.5+2e-9))return 0;}
+ return 1;
 }
 static int gfs_vp_block_levels(void){static int v=-2;if(v==-2){const char*e=getenv("GFS_VAR_BLOCK_KDK");v=e?atoi(e):-1;if(v>12)v=12;}return v;}
 static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorkspace*w,const GfsVarPressureConfig*c,int n,int Lreq,double cap,double shrink,
@@ -415,11 +447,45 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  gfs_vp_carry_on=0;
  if(gfs_vp_carry_n!=n){free(gfs_vp_carry_e);free(gfs_vp_carry_fv);gfs_vp_carry_e=malloc((size_t)n*sizeof(double));gfs_vp_carry_fv=malloc((size_t)n*sizeof(double));gfs_vp_carry_n=gfs_vp_carry_e&&gfs_vp_carry_fv?n:0;}
  if(ok&&scalar)for(int i=0;i<n;i++)dacc[i]=.5*hf*dprev[i];
+ /* LAZY HELD CELLS (2026-12-06, v214). At a patch tick the patch evaluation reads only the slots of the patch and the
+  * kicks change only its inner cells, so a held cell outside the slots is not read before the last tick. Its drift
+  * (and contact) of the ticks 1..N-1 is replayed at the last tick, cell by cell, with the same operations in the same
+  * order: the state is bit-identical and a patch tick no longer passes over the whole mesh (the Re 20 cylinder spent
+  * 25-30 % of its time in these passes). GFS_VAR_BLOCK_LAZY=0: every tick passes over all cells as before. */
+ unsigned char*act=NULL;int lazy=0;
+ {static int lz=-1;if(lz<0){const char*e=getenv("GFS_VAR_BLOCK_LAZY"),*v=getenv("GFS_VAR_CYL_BOUNDARY_EVERY_TICK");
+   lz=!(e&&!strcmp(e,"0"))&&!(v&&!strcmp(v,"1"))&&!getenv("GFS_VAR_BLOCK_TICK_DIAG")&&!getenv("GFS_VAR_BLOCK_TICK_SUM");}
+  if(lz&&ok&&patch&&N>1&&R.nt>0&&!gfs_vp_dist_sim&&(act=calloc((size_t)n,1))){for(int q=0;q<R.nt;q++)act[R.cell[q]]=1;lazy=1;}}
+ /* v215: at a patch tick the loops run over the ascending lists of the slot cells (drift, contact) and of the inner
+  * cells (kicks), the same cells in the same order as the full loops with their skips */
+ int*alist=NULL,*flist=NULL,nal=0,nfl=0;
+ if(lazy){alist=malloc((size_t)n*sizeof(int));flist=malloc((size_t)n*sizeof(int));
+  if(alist&&flist){for(int i=0;i<n;i++){if(act[i])alist[nal++]=i;if(!held[i])flist[nfl++]=i;}}
+  else{free(alist);free(flist);alist=flist=NULL;free(act);act=NULL;lazy=0;}}
  for(int k=1;k<=N&&ok;k++){
   const double wk=k==N?.5*hf:hf;
-  for(int i=0;i<n;i++){
+  const int dlist=lazy&&k<N,dn=dlist?nal:n;
+  for(int li=0;li<dn;li++){
+   const int i=dlist?alist[li]:li;
    if(skip&&skip[i])continue;
-   const double tau=(HELD(i)?k:1)*hf-.5*hi[i];      /* from the middle of the cell's step to the tick */
+   int kk=k;
+   if(lazy&&!act[i]){      /* lazy held cell (k == N here): ticks 1..N now */
+    kk=1;
+    if(!dg&&gfs_vp_replay_fast(c,cyl!=NULL,cur[i].x,vh[i],H)){
+     double xr[2]={cur[i].x[0],cur[i].x[1]};
+     for(;kk<N;kk++){
+      double xn[2]={xr[0],xr[1]};
+      for(int d=0;d<2;d++)xn[d]+=hf*vh[i][d];
+      for(int d=0;d<2;d++){const double dq=xn[d]-xr[d];if(fabs(dq)>=.5*c->L[d]){ok=0;bad=i;why=1;}xr[d]=xn[d];}
+      const double f=kk*hf,Wk=b[i].W+f*wfresh[i],Uk=b[i].U+f*eprev[i];
+      if(!(Uk>0)||!isfinite(Uk)||!isfinite(Wk)){ok=0;bad=i;why=3;}
+      if(!ok)break;
+     }
+     cur[i].x[0]=xr[0];cur[i].x[1]=xr[1];
+    }
+   }
+   for(;kk<=k;kk++){
+   const double tau=(HELD(i)?kk:1)*hf-.5*hi[i];      /* from the middle of the cell's step to the tick */
    double xn[2]={cur[i].x[0],cur[i].x[1]};
    if(dg){
     const double vg0[2]={vh[i][0],vh[i][1]};
@@ -460,28 +526,29 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     cur[i].x[d]=q;
     const double vpr=vh[i][d]+ah[i][d]*tau;cur[i].v[d]=vpr;
    }
-   if(HELD(i)){const double f=k==N?.5*H:k*hf;cur[i].W=(k==N?Wst[i]:b[i].W)+f*wfresh[i];cur[i].U=(k==N?Ust[i]:b[i].U)+f*eprev[i];}
+   if(HELD(i)){const double f=kk==N?.5*H:kk*hf;cur[i].W=(kk==N?Wst[i]:b[i].W)+f*wfresh[i];cur[i].U=(kk==N?Ust[i]:b[i].U)+f*eprev[i];}
    else{
    cur[i].W=Wst[i]+.5*hf*wfresh[i];
    cur[i].U=Ust[i]+.5*hf*eprev[i];
    }
    cur[i].fraction=cur[i].W;cur[i].fraction_valid=1;
    if(!(cur[i].U>0)||!isfinite(cur[i].U)||!isfinite(cur[i].W)){ok=0;bad=i;why=3;}
+   if(kk<k){      /* a replayed tick: its contact, as the contact loop of that tick did */
+    if(!ok)break;
+    if(cyl){const int cw=gfs_vp_tick_contact(gfs_vp_contact_elastic(),i,kk,HELD(i),hf,hi,cur,vh,ah,Ust,eprev);if(cw){ok=0;bad=i;why=cw;break;}}
+   }
+   }
   }
   ok=gfs_vp_dist_and(ok);      /* distributed runner: every rank stops if one does (the evaluation below is collective) */
   if(!ok)break;
   if(cyl){
    const int elastic=gfs_vp_contact_elastic();
-   for(int i=0;i<n;i++){
-    const double before=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1]),v0[2]={vh[i][0],vh[i][1]};
-    if(!(elastic?gfs_vp_cylinder_contact_elastic:gfs_fixed_cylinder_contact)(&cur[i].x[0],&cur[i].x[1],&vh[i][0],&vh[i][1])){ok=0;bad=i;why=7;break;}
-    if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){gfs_vp_contact_n++;for(int d=0;d<2;d++)gfs_vp_contact_imp[d]-=cur[i].m*(vh[i][d]-v0[d]);}
-    const double de=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1])-before;
-    if(elastic){if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){Ust[i]-=de;      /* de = 0 up to rounding */
-      const double tau=(HELD(i)?k:1)*hf-.5*hi[i];for(int d=0;d<2;d++)cur[i].v[d]=vh[i][d]+ah[i][d]*tau;cur[i].U=(HELD(i)?cur[i].U-de:Ust[i]+.5*hf*eprev[i]);
-      if(!(cur[i].U>0)){ok=0;bad=i;why=3;break;}}}
-    else if(de!=0){Ust[i]-=de;cur[i].U=Ust[i]+.5*hf*eprev[i];for(int d=0;d<2;d++)cur[i].v[d]=vh[i][d]+.5*hf*ah[i][d];
-     if(!(cur[i].U>0)){ok=0;bad=i;why=3;break;}}
+   const int clist=lazy&&k<N,cn=clist?nal:n;
+   for(int li=0;li<cn;li++){
+    const int i=clist?alist[li]:li;
+    if(lazy&&k<N&&!act[i])continue;      /* lazy held cell: its contacts are replayed with its drift at the last tick */
+    const int cw=gfs_vp_tick_contact(elastic,i,k,HELD(i),hf,hi,cur,vh,ah,Ust,eprev);
+    if(cw){ok=0;bad=i;why=cw;break;}
    }
    /* 2026-12-05: the boundary samples of the whole mesh are rebuilt only when the whole mesh is evaluated next (or the
     * step ends). A patch has no exterior slots, so the rebuild at every patch tick (a serial pass over all cells, 24 %
@@ -551,7 +618,9 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     slow[i][3]=(fh[0]*cur[i].v[0]+fh[1]*cur[i].v[1])-(rp->force[0]*st->v[0]+rp->force[1]*st->v[1]);
     slow[i][4]=rk[i].Wdot-rp->Wdot;}
   }
-  for(int i=0;i<n;i++){
+  const int klist=lazy&&sub,kn=klist?nfl:n;
+  for(int li=0;li<kn;li++){
+   const int i=klist?flist[li]:li;
    if(skip&&skip[i])continue;
    if(sub&&held[i])continue;
    const double m=cur[i].m;double Fh[2],e=-cur[i].P*rk[i].Vdot+(cur[i].U/cur[i].K)*rk[i].Kdot,fv=0;
@@ -579,6 +648,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    }else for(int d=0;d<2;d++)vh[i][d]=vs[d];
   }
  }
+ free(act);free(alist);free(flist);
  if(ok&&patch){
   /* remainder of the energy identity (two time weights): heat of the held cells of the patch (guard rings and
    * samples), by mass */

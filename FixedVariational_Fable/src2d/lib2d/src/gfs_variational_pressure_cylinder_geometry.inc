@@ -179,10 +179,13 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
  }
  if(!w->mesh.geometry)w->mesh.geometry=calloc(n,sizeof(*w->mesh.geometry));m.geometry=w->mesh.geometry;
  double*boxw=fv_localw_on()?fv_boxw_build(&m,nc,head,next):NULL;fv_boxw=boxw;fv_boxw_total=grid->total;   /* distance-resolved weight bound */
-#pragma omp parallel if(n>1024) reduction(max:bad,maximum)
+/* 2026-12-06 (v213): a patch of the local ticks (n <= 1024) is built in parallel too, one cell per chunk; the cells are
+  * independent and the reductions are maxima, so the geometry is bit-identical with the serial build */
+ const int vp_geo_chunk=n>1024?32:1;
+#pragma omp parallel if(n>16) reduction(max:bad,maximum)
  {
   NativeWork*work=grid->work+omp_get_thread_num();
-#pragma omp for schedule(dynamic,32)
+#pragma omp for schedule(dynamic,vp_geo_chunk)
   for(int i=0;i<n;i++){
    if(fv_native_cell(&m,i,work,nc,cw,head,next,x,Wmax,&maximum,NULL)){
     #pragma omp critical
