@@ -104,6 +104,25 @@ static int vp_volume_graph(void){static int v=-1;if(v<0){const char*e=getenv("GF
  * for any symmetric B; the heat is l^T B l = sum_i l_i^2/(2 diag_i) >= 0, deposited in cell i. */
 /* GFS_VAR_WEIGHT_LOCAL=m (m >= 1): m damped-Jacobi sweeps from zero with the same factor 1/2,
  * B_m = (1/2) sum_{k<m} (I - diag^-1 L/2)^k diag^-1: symmetric, positive, stencil of m neighbour rings. */
+/* HALO EXCHANGE (2026-12-05, distributed blocks). A host that evaluates a block of a mesh distributed over MPI ranks
+ * sets a function that overwrites the values of the halo cells in a per-cell array with the values their owners
+ * computed. It is called with the increment x of every damped-Jacobi sweep of the local closure (the kinematic rates,
+ * the slip of K and of S): the iterates kin and y are sums of these increments, so the cells of the block see the
+ * iterates of the whole mesh, and the halo needs the stencil of one sweep instead of m sweeps. NULL (default): nothing
+ * is called. The host must make every rank call it equally often (it is a collective exchange). */
+static void(*vp_halo_sync)(void*,double*)=NULL;static void*vp_halo_ctx=NULL;
+void gfs_var_halo_sync(void(*f)(void*,double*),void*ctx){vp_halo_sync=f;vp_halo_ctx=ctx;}
+/* With the exchange the identities of the closure (slip work = deposited heat, l.y = sum of the heat terms) hold for the
+ * whole mesh, not for a block: the halo cells carry the iterates of their owners. Their sums then run over the own
+ * cells of every rank (own[i] = 1) and are added over the ranks by sum (ctx of gfs_var_halo_sync); the exterior share of
+ * the block's outer faces (halo cells only; zero on the periodic whole mesh) is left out. */
+static void(*vp_halo_sum)(void*,long double*,int)=NULL;static const unsigned char*vp_halo_own=NULL;
+void gfs_var_halo_reduce(void(*sum)(void*,long double*,int),const unsigned char*own){vp_halo_sum=sum;vp_halo_own=own;}
+static void vp_closure_sums(int n,const double*load,const double*y,const double*heat,long double out[3]){
+ long double a=0,b=0,c=0;
+ for(int i=0;i<n;i++){if(vp_halo_own&&!vp_halo_own[i])continue;a+=load[i]*y[i];b+=heat[i];c+=fabs(load[i]*y[i]);}
+ out[0]=a;out[1]=b;out[2]=c;if(vp_halo_sum)vp_halo_sum(vp_halo_ctx,out,3);
+}
 static int vp_weight_local(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_WEIGHT_LOCAL");v=e?atoi(e):0;if(v<0)v=0;}return v;}
 static int vp_no_kinematic(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_NO_KINEMATIC");v=e&&!strcmp(e,"1");}return v;}
 /* GFS_VAR_METRIC_SPLIT=2 (2026-11-29, local closure only): the fit metric K is the complete single matrix of
@@ -823,6 +842,7 @@ static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,d
    }
   }
   shared_block_solve(g,res,x);
+  if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
   #pragma omp parallel for schedule(static) if(n>2048)
   for(int i=0;i<n;i++)y[i]+=.5*x[i];   /* x = x_it */
   if(2*it<sweeps)for(int i=0;i<n;i++){
@@ -865,6 +885,7 @@ static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*r
  for(int it=0;it<sweeps;it++){
   shared_residual(g,load,y,res);
   shared_block_solve(g,res,x);
+  if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
   #pragma omp parallel for schedule(static)
   for(int i=0;i<n;i++)y[i]+=.5*x[i];   /* x = x_it */
   if(2*it<sweeps){
@@ -989,6 +1010,7 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
   for(int it=0;it<sweeps;it++){
    shared_residual(g,g->trace,g->kin,res);
    shared_block_solve(g,res,x);
+   if(vp_halo_sync)vp_halo_sync(vp_halo_ctx,x);
    #pragma omp parallel for schedule(static) if(n>2048)
    for(int i=0;i<n;i++)g->kin[i]+=.5*x[i];
   }
@@ -1059,7 +1081,11 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
    }
   }
   vp_weight_external+=xheat;g->xheat=xheat;
-  {long double ly=0,hs=xheat-cheat,sc=0;
+  if(vp_halo_sync){long double v[3];vp_closure_sums(n,g->load,y,heat,v);      /* distributed blocks (see vp_closure_sums) */
+   long double ly=v[0],hs=v[1]-cheat,sc=v[2];
+   if(vp_heat_exact()&&hs+cheat>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=(ly+cheat)/(hs+cheat);for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
+   if(fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)&&!vp_volume_graph()){fprintf(stderr,"[weight local] heat identity defect %Lg of %Lg (all ranks)\n",ly-hs,sc);return 0;}}
+  else{long double ly=0,hs=xheat-cheat,sc=0;
    for(int i=0;i<n;i++){ly+=g->load[i]*y[i];hs+=heat[i];sc+=fabs(g->load[i]*y[i]);}
    if(vp_heat_exact()&&hs-(xheat-cheat)>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){   /* GFS_VAR_HEAT_EXACT: heat = slip work l.y exactly */
     const long double f=(ly-(xheat-cheat))/(hs-(xheat-cheat));for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
@@ -1222,9 +1248,14 @@ static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,Fa
             if(!shared_full(&g2)){shared_free(&g2);return 0;}
             local_slip(&g2,sweeps,g2.load,res,x,y,heat,&xheat);
             vp_weight_external+=xheat;
+            if(vp_halo_sync){long double v[3];vp_closure_sums(n,g2.load,y,heat,v);ly=v[0];hs=v[1];sc=v[2];xheat=0;      /* distributed blocks */
+             if(vp_heat_exact()&&hs>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=ly/hs;for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);
+              vp_closure_sums(n,g2.load,y,heat,v);hs=v[1];}}
+            else{
             for(int i=0;i<n;i++){ly+=g2.load[i]*y[i];hs+=heat[i];sc+=fabs(g2.load[i]*y[i]);}
             if(vp_heat_exact()&&hs>0&&fabsl(ly-hs-xheat)<=1e-6L*fmaxl(sc,1e-300L)){   /* GFS_VAR_HEAT_EXACT: heat = slip work exactly */
              const long double f=(ly-xheat)/hs;long double h2=0;for(int i=0;i<n;i++){heat[i]=(double)(heat[i]*f);h2+=heat[i];}hs=h2;}
+            }
             if(fabsl(ly-hs-xheat)>1e-9L*fmaxl(sc,1e-300L)){fprintf(stderr,"[weight local] metric split: heat identity defect %Lg of %Lg\n",ly-hs-xheat,sc);ok=0;}
             for(int i=0;ok&&i<n;i++){
                 g->peff[i]=g->rate[i]-g->kin[i];g->rate[i]=g->kin[i]+y[i];deposition[i]+=heat[i];
