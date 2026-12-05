@@ -418,7 +418,18 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  long double en=0;
  for(int i=0;i<n;i++){const double x0=st[i].x[0],x1=st[i].x[1];st[i]=B->loc[i];st[i].x[0]=x0;st[i].x[1]=x1;r[i]=R->r[i];
   en+=st[i].U+.5L*st[i].m*(st[i].v[0]*st[i].v[0]+st[i].v[1]*st[i].v[1]);}
- const int imp=gfs_var_cell_arrays_import(w,bd,sg);
+ int imp=gfs_var_cell_arrays_import(w,bd,sg);
+ /* face lists of the own cells for the patch construction of the runner: an own neighbour (or the image of one) by its
+  * own index, a halo cell or a sample as an exterior slot (index n): a patch of this stage stays inside the rank */
+ {long*off=malloc((size_t)(n+1)*sizeof(long));int fj[64];double fr[64][2];long nf=0;
+  if(!off)MPI_Abort(comm,99);off[0]=0;
+  for(int q=0;q<n;q++){const int k=gfs_var_neighbors(R->w,q,64,fj,fr);if(k<0||k>64){fprintf(stderr,"[DIST] rank %d: face list\n",rank);MPI_Abort(comm,99);}nf+=k;off[q+1]=nf;}
+  int*jj=malloc((size_t)(nf>0?nf:1)*sizeof(int));double(*rr)[2]=malloc((size_t)(nf>0?nf:1)*sizeof(*rr));if(!jj||!rr)MPI_Abort(comm,99);
+  for(int q=0;q<n;q++){const int k=gfs_var_neighbors(R->w,q,64,fj,fr);
+   for(int e=0;e<k;e++){int j=fj[e];
+    if(j>=0&&j>=R->nr)j=(R->alias[j]>=0&&R->alias[j]<n)?R->alias[j]:n;else if(j>=n)j=n;
+    jj[off[q]+e]=j;rr[off[q]+e][0]=fr[e][0];rr[off[q]+e][1]=fr[e][1];}}
+  imp=imp&&gfs_var_adjacency_import(w,off,jj,(const double(*)[2])rr);free(off);free(jj);free(rr);}
  double v2[2]={R->audit.dt,gfs_var_slow_bound()};MPI_Allreduce(MPI_IN_PLACE,v2,2,MPI_DOUBLE,MPI_MIN,comm);
  gfs_var_slow_bound_set(v2[1]);
  a->dt=v2[0];a->energy=(double)gfs_vp_dist_sum(en);a->failure=0;
@@ -427,6 +438,14 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  tsum[0]+=t1-t0;tsum[1]+=t2-t1;tsum[2]+=t3-t2;tsum[3]+=B->sweep.seconds-ex0;
  if(rank==0&&(calls++%20==0))fprintf(stderr,"[DIST] evaluation %ld (blocks built %ld): sums over the evaluations: build + fetch %.2f s (ppadding %.2f, block + plans %.2f), evaluate %.2f s (sweep exchange %.2f s), rest %.2f s\n",
   calls,B->builds,tsum[0],B->tb[0],B->tb[1],tsum[1],tsum[3],tsum[2]);
+ {static double own_work=0,own_geom=0,own_lin=0;own_work+=(t2-t1)-(B->sweep.seconds-ex0);      /* evaluation time of this rank without the exchange (waits) */
+  static GfsVarPressureWorkspace*pw=NULL;static GfsVarPressurePerformance pp;GfsVarPressurePerformance pf;gfs_var_pressure_performance(R->w,&pf);
+  if(pw!=R->w){memset(&pp,0,sizeof(pp));pw=R->w;}
+  own_geom+=pf.geometry_seconds-pp.geometry_seconds;own_lin+=pf.linear_seconds-pp.linear_seconds;pp=pf;
+  static long cc=0;if(cc++%20==0){double v[10]={(double)n,(double)R->nr,(double)R->nt,own_work,own_geom,own_lin,-(double)n,-own_work,-own_geom,-own_lin},mx[10];
+   MPI_Reduce(v,mx,10,MPI_DOUBLE,MPI_MAX,0,comm);
+   if(rank==0)fprintf(stderr,"[DIST] balance over the ranks: own cells max %.0f min %.0f, material slots max %.0f, slots max %.0f; sums so far: evaluation without the exchange max %.2f min %.2f s, geometry max %.2f min %.2f s, linear max %.2f min %.2f s\n",
+    mx[0],-mx[6],mx[1],mx[2],mx[3],-mx[7],mx[4],-mx[8],mx[5],-mx[9]);}}
  free(skip);free(ownm);free(bd);free(sg);
  if(!all)MPI_Abort(comm,99);
  return 1;
