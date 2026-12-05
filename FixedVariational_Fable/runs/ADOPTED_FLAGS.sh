@@ -3,7 +3,10 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v187; ADOPTED_3D=solver_cd74a
+ADOPTED_1D=p38; ADOPTED_2D=v197; ADOPTED_3D=solver_cd74a
+# 2026-12-05 (user: "v197로 올려"): 2D v197 = v187 + parallel efficiency v188-v192 (bit-identical to the serial code; v189 removes
+# the run-to-run differences of the atomic bound sums) + solid-body diffusion limits v193-v197 (conductance of a face and viscous
+# stress of a cell limited to what one step carries, level 1; GFS_VAR_VISCOSITY_NU runs only).
 # 2026-12-05 (user: "v187 로 올려"): 2D v187 = v186 + heat conduction with the solid-body viscosity (GFS_VAR_VISCOSITY_NU runs only;
 # chi = nu, GFS_VAR_PRANDTL overrides). Other tests are not touched by it.
 # 2026-12-04 (user: "v186을 채택"): 2D v186 = v178 + switches that are off by default (pair-only ticks, viscosity with a solid body, continuous
