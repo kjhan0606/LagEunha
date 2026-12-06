@@ -974,17 +974,6 @@ static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*r
  * the reaction does the work lambda d(d^2)/dt, and the difference lambda nu_res (the part of the violation that
  * is left) is heat; nu_res >= 0 is enforced by halving all multipliers (at most twice) or dropping them. */
 static int vp_ownership_local(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_OWNERSHIP_LOCAL");v=e&&!strcmp(e,"1");}return v;}
-/* GFS_VAR_OWNERSHIP_BOUND=k (v233, 2026-12-06; default 0 = off; Docs/OWNERSHIP_METRIC_SPLIT_2026-12-06.md). The bound
- * |W_i - W_j| <= k d^2 for neighbours, in the closure WITH the metric split: for an edge at the bound whose rates would
- * carry it further, nu = s (w_i - w_j) - k d(d^2)/dt > 0 with the final rates w = kin + B_S l, a multiplier lambda >= 0
- * enters the load, l' = l - A^T lambda, and the two generators receive -/+ 2 k lambda r. Power of the weight sector:
- *   l.w = (B_K l').t + l'.B_S l' + lambda k d(d^2)/dt + lambda nu_res,
- * transpose with peff = B_K l' (the K sweeps repeated for the final load), slip heat of the S sweeps for l', work of the
- * pair reaction, and the heat of the violation that is left (nu_res >= 0 for every kept multiplier). The multipliers
- * are found at the S stage (pressure_network), a few Uzawa passes with the S conductance of the edge; an edge that
- * ends over-corrected is halved, then dropped, edge by edge. GFS_VAR_OWNERSHIP_LOCAL=1 (k = 1 at the K stage, before
- * the metric split existed) is left as it was and excludes this switch. */
-static double vp_own_bound(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_OWNERSHIP_BOUND");v=e?atof(e):0;if(!(v>0)||vp_ownership_local())v=0;}return v;}
 #include "kinetic_linear.inc"
 /* The unconstrained problem is independent of both the cap horizon and the
  * active set. Compare every matrix and load entry before reusing its solution.
@@ -1303,59 +1292,6 @@ static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,Fa
             if(!shared_full(&g2)){shared_free(&g2);return 0;}
             local_slip(&g2,sweeps,g2.load,res,x,y,heat,&xheat);
             if(vp_halo_abort){shared_free(&g2);return 0;}
-            double*oh=NULL;      /* ownership bound: heat of the residual violation, per cell */
-            const double kb=vp_own_bound();
-            if(kb>0&&!vp_halo_sync){
-                int*na=g->fixed,any=0,kept=0,gaveup=0;double*nu=g->work;      /* work has ne+n entries */
-                #define OB_RES(k,sg) ((sg)*((g->kin[g->edge[k].i]+y[g->edge[k].i])-(g->kin[g->edge[k].j]+y[g->edge[k].j]))-kb*g->gdot[k])
-                #define OB_APPLY() do{for(int i=0;i<n;i++)g2.load[i]=g->load[i];\
-                  for(int k=0;k<g->nf;k++)if(g->lam[k]!=0){g2.load[g->edge[k].i]-=g->lam[k];g2.load[g->edge[k].j]+=g->lam[k];}\
-                  local_slip(&g2,sweeps,g2.load,res,x,y,heat,&xheat);}while(0)
-                for(int i=0;i<n;i++)na[i]=0;
-                for(int k=0;k<g->nf;k++){
-                    nu[k]=0;g->lam[k]=0;if(!(fabs(g->sr[k])>=kb))continue;
-                    const double sg=g->sr[k]>0?1:-1;
-                    if(OB_RES(k,sg)>0){nu[k]=sg;na[g->edge[k].i]++;na[g->edge[k].j]++;any++;}
-                }
-                if(any){
-                    for(int pass=0;pass<3;pass++){
-                        for(int k=0;k<g->nf;k++){
-                            if(nu[k]==0)continue;
-                            const SharedEdge e=g2.edge[k];const double sg=nu[k],K=shared_edge_K(e);
-                            const double l=fabs(g->lam[k])+OB_RES(k,sg)*K/(na[e.i]>na[e.j]?na[e.i]:na[e.j]);
-                            g->lam[k]=l>0?sg*l:0;
-                        }
-                        OB_APPLY();
-                    }
-                    for(int round=0;round<8;round++){      /* over-corrected edges, edge by edge: halved twice, then dropped */
-                        int bad=0;
-                        for(int k=0;k<g->nf;k++){
-                            if(g->lam[k]==0)continue;
-                            if(OB_RES(k,g->lam[k]>0?1.:-1.)<0){g->lam[k]=round<2?.5*g->lam[k]:0;bad++;}
-                        }
-                        if(!bad)break;
-                        if(round==7){for(int k=0;k<g->nf;k++)g->lam[k]=0;gaveup=1;}      /* no set of multipliers found: none in this evaluation */
-                        OB_APPLY();
-                    }
-                    oh=calloc((size_t)n,sizeof(double));if(!oh){shared_free(&g2);return 0;}
-                    for(int k=0;k<g->nf;k++){
-                        if(g->lam[k]==0)continue;
-                        const SharedEdge e=g2.edge[k];const double Z=e.left_z+e.right_z,left=OB_RES(k,g->lam[k]>0?1.:-1.),hc=fabs(g->lam[k])*left;
-                        if(left<0){fprintf(stderr,"[ownership bound] over-corrected edge left after the fixes\n");free(oh);shared_free(&g2);return 0;}
-                        oh[e.i]+=hc*e.left_z/Z;oh[e.j]+=hc*e.right_z/Z;kept++;
-                    }
-                    /* the K sweeps for the final load: peff = B_K l' of the kinematic transpose */
-                    {double*rk=g->sol,*yk=g->sol+n,*xk=g->rhs,*hk=g->peff;long double xk_=0;
-                     for(int i=0;i<n;i++)g->load[i]=g2.load[i];
-                     local_slip(g,sweeps,g->load,rk,xk,yk,hk,&xk_);
-                     for(int i=0;i<n;i++)g->rate[i]=g->kin[i]+yk[i];}
-                    for(int i=0;i<n;i++)na[i]=0;
-                }
-                #undef OB_RES
-                #undef OB_APPLY
-                {static long calls=0,act=0,gu=0;if(any)act++;gu+=gaveup;
-                 if(calls++%2000==0)fprintf(stderr,"[ownership bound] k=%g: %d edges at the bound with a violating rate, %d multipliers kept (evaluations with such edges so far %ld of %ld, given up %ld)\n",kb,any,kept,act,calls,gu);}
-            }
             vp_weight_external+=xheat;
             if(vp_halo_sync){long double v[4];vp_closure_sums(n,g2.load,y,heat,v);ly=v[0];hs=v[1];sc=v[2];xheat=v[3];      /* distributed blocks: the exterior share of the own cells of all ranks */
              if(vp_halo_abort){shared_free(&g2);return 0;}
@@ -1369,10 +1305,8 @@ static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,Fa
             if(fabsl(ly-hs-xheat)>1e-9L*fmaxl(sc,1e-300L)){fprintf(stderr,"[weight local] metric split: heat identity defect %Lg of %Lg\n",ly-hs-xheat,sc);ok=0;}
             for(int i=0;ok&&i<n;i++){
                 g->peff[i]=g->rate[i]-g->kin[i];g->rate[i]=g->kin[i]+y[i];deposition[i]+=heat[i];
-                if(oh)deposition[i]+=oh[i];
                 if(!isfinite(g->rate[i])||!isfinite(deposition[i]))ok=0;
             }
-            free(oh);
             a->active=0;
         }
         shared_free(&g2);w->cut_count=recorded;return ok;

@@ -778,8 +778,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  if(gfs_vp_dist_sim){if(!gfs_vp_dist_hold)gfs_vp_dist_block_free(&gfs_vp_db);gfs_vp_dist_hold=0;
   if(!kh||cylinder){
    fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box (stage 5)\n");MPI_Abort(MPI_COMM(s),99);}
-  {const char*ol=getenv("GFS_VAR_OWNERSHIP_LOCAL"),*vpj=getenv("GFS_VAR_VOLUME_PROJECT"),*ob=getenv("GFS_VAR_OWNERSHIP_BOUND");      /* per-rank sweep counts / per-rank projections */
-   if(ob&&atof(ob)>0){fprintf(stderr,"[DIST] GFS_VAR_OWNERSHIP_BOUND is not supported by the distributed runner yet (the multipliers of an edge across ranks)\n");MPI_Abort(MPI_COMM(s),99);}
+  {const char*ol=getenv("GFS_VAR_OWNERSHIP_LOCAL"),*vpj=getenv("GFS_VAR_VOLUME_PROJECT");      /* per-rank sweep counts / per-rank projections */
    if((ol&&!strcmp(ol,"1"))||(vpj&&atoi(vpj)>0)){fprintf(stderr,"[DIST] GFS_VAR_OWNERSHIP_LOCAL=1 and GFS_VAR_VOLUME_PROJECT>0 are not supported by the distributed runner\n");MPI_Abort(MPI_COMM(s),99);}}}
  if(!(rt||kh||sedov||gresho||cylinder)||!(cap>0)||(NID(s)!=1&&!gfs_vp_dist_sim)||GAS_EVOLMETHOD(s)!=3||
     Xmin_HydroExam(s)!=0||Ymin_HydroExam(s)!=0){

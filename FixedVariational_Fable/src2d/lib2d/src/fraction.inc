@@ -172,7 +172,7 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
      * generators of an edge held at the limit are pushed apart with 2 lambda r */
     for(int k=0;k<graph.nf;k++){
         if(graph.lam[k]==0)continue;
-        const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const double l=(vp_own_bound()>0?vp_own_bound():1)*fabs(graph.lam[k]);      /* ownership bound: -/+ 2 k lambda r */
+        const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const double l=fabs(graph.lam[k]);
         for(int d=0;d<2;d++){r[e.i].force[d]-=2*l*f->r[d];r[e.j].force[d]+=vp_sign(f->mirror,d)*2*l*f->r[d];}
     }
     if(vp_jump_complement())for(int k=0;k<graph.nf;k++){

@@ -115,3 +115,28 @@ k is then a number the user has to choose (as the factor of 2026-11-26), not som
   into a contact force between generators, with its heat.
 - Running tests (Slurm 491707-491709, restart at t = 10.5 with v232): ownership + no metric split, no metric split
   alone (control), elastic wall contact.
+
+## 8. Outcome (2026-12-07): implemented, tested, withdrawn
+
+The constraint of section 5 was implemented as `GFS_VAR_OWNERSHIP_BOUND=k` (1D p39, 2D v233, 3D cd75a; default off).
+The power identity of section 3 closed to round-off (cylinder restart: -3e-15).
+
+- Cylinder Re 20 from t = 0 with k = 10 (`runs/own_test/b10_t0`): up to t = 6 the bound holds (largest |dW|/d^2 of
+  pairs closer than 0.3 h: 10.2 against 173 without it; no pair closer than 0.03 h against 2), no entropy loss.
+- KH 128x256 with k = 10: two pairs of cells lose 55-66 % of their entropy function, each in one event (density maximum
+  3.4 against 2.1). Diagnosis (`runs/own_test/khdiag`, build v234 with a print): the multiplier of ONE edge (d/h 0.13,
+  sigma at -10, approaching pair) runs away within three evaluations, lambda -0.03 -> -84 -> -546 -> -2297, reaction
+  power -0.05 -> -0.40 -> +29.7 against a cell thermal energy of 8.8e-4; then "predicted thermal energy not positive",
+  retries, and the step is accepted with the thermal energy moved into the kinetic energy of the pair. Energy stays
+  exact. The reaction force 2 k lambda r (1.7 at lambda = 84) exceeds the pressure force on a cell (~0.08) by more
+  than an order of magnitude: a stiff force that the explicit ticks do not integrate.
+- Elastic wall contact (restart at t = 10.5): fails at t = 10.70, earlier than the default (10.77).
+
+A cure (step bound from the reaction, implicit multipliers, or a bound on the weight rates only) would be one more
+mechanism. Decision of the user, 2026-12-07: the subsonic Re 20 cylinder is given up (it has no dynamic-Riemann
+counterpart; the Mach-3 cylinder stays in the suite) and the bound is removed from the sources. Sources are back at
+p38 / v232 / cd74a (2D build v235 identical to v221 on nine families + the Re 20 restart, `runs/id235`); the bound
+versions are kept as `*.p39`, `*.v234`, `*.cd75`.
+
+KNOWN LIMIT: with strictly Lagrangian generators and no ownership bound, a stagnation zone on a no-slip wall
+collects generators away from their cells; the Re 20 cylinder fails at t = 10.77 (section "cause", runs/JOBS.txt).
