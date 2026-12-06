@@ -288,6 +288,18 @@ static void gfs_vp_dist_test(const GfsVarPressureConfig*c,int n,const treevorost
  * no local-tick patches, no passive scalar. A failure inside one rank's evaluation ends the job (MPI_Abort): the other
  * ranks would wait in the next exchange (a failure-safe protocol is a later stage). */
 static SimParameters*gfs_vp_dist_sim=NULL;      /* set by the runner in this mode, NULL otherwise */
+static int gfs_vp_dist_prefail=0;      /* stage 0 of 4.2: this rank failed before a collective whole evaluation */
+/* GFS_VAR_DIST_FAIL_PATCH=r,k / GFS_VAR_DIST_FAIL_DYE=r,k (DIAGNOSTIC, distributed runner only): rank r reports a failure of its
+ * k-th patch evaluation (kind 0: patch ticks and closing slow part) / dye stage (kind 1) of the run */
+static int gfs_vp_dist_inject(int kind){
+ if(!gfs_vp_dist_sim)return 0;
+ static int rk[2]={-2,-2};static long at[2]={0,0},cnt[2]={0,0};
+ if(rk[kind]==-2){const char*e=getenv(kind?"GFS_VAR_DIST_FAIL_DYE":"GFS_VAR_DIST_FAIL_PATCH");rk[kind]=-1;if(e)sscanf(e,"%d,%ld",&rk[kind],&at[kind]);}
+ if(rk[kind]<0)return 0;
+ int rank=0;MPI_Comm_rank(MPI_COMM(gfs_vp_dist_sim),&rank);if(rank!=rk[kind])return 0;
+ if(++cnt[kind]!=at[kind])return 0;
+ fprintf(stderr,"[DIST] rank %d: injected failure of %s %ld\n",rank,kind?"dye stage":"patch evaluation",cnt[kind]);return 1;
+}
 static int gfs_vp_dist_mode(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST");v=e&&!strcmp(e,"1");}return v;}
 static int gfs_vp_dist_and(int ok){if(!gfs_vp_dist_sim)return ok;int g=ok?1:0;MPI_Allreduce(MPI_IN_PLACE,&g,1,MPI_INT,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));return g;}
 static double gfs_vp_dist_min(double v){if(gfs_vp_dist_sim)MPI_Allreduce(MPI_IN_PLACE,&v,1,MPI_DOUBLE,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));return v;}
@@ -438,14 +450,15 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  gfs_var_halo_sync(gfs_vp_halo_sync_cb,&B->sweep);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,ownm);gfs_var_halo_abort(0);
  /* GFS_VAR_DIST_FAIL_TEST=<rank>,<evaluation> (DIAGNOSTIC): that rank reports a failure of that evaluation without evaluating */
  static long nev=0;nev++;int inject=0;{static int fr=-2;static long fe=0;if(fr==-2){const char*e=getenv("GFS_VAR_DIST_FAIL_TEST");fr=-1;if(e)sscanf(e,"%d,%ld",&fr,&fe);}inject=fr==rank&&nev==fe;}
+ const int prefail=gfs_vp_dist_prefail;if(prefail){inject=1;gfs_vp_dist_prefail=0;}      /* stage 0: failed before this collective evaluation (dye stage) */
  int ok=inject?0:gfs_vp_region_evaluate(R,c,B->loc,gfs_var_face_horizon_get(w));
  const int aborted=gfs_var_halo_aborted();
  gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);gfs_vp_region_dye=NULL;gfs_var_halo_abort(0);
  if(ok)ok=!gfs_vp_halo_status(comm,0);      /* the last status: did another rank fail after our last exchange? */
  else if(!aborted)gfs_vp_halo_status(comm,1);      /* our own failure: tell the others (they wait in a status reduction) */
  if(!ok){
-  if(!aborted||inject)fprintf(stderr,"[DIST] rank %d: block evaluation %ld failed (failure %d%s); every rank retries the step\n",rank,nev,inject?-1:R->audit.failure,inject?", injected":"");
-  free(skip);free(ownm);free(bd);free(sg);memset(a,0,sizeof(*a));a->failure=inject?50:(R->audit.failure?R->audit.failure:51);a->dt=HUGE_VAL;return 0;}
+  if(!aborted||inject)fprintf(stderr,"[DIST] rank %d: block evaluation %ld failed (failure %d%s); every rank retries the step\n",rank,nev,inject?-1:R->audit.failure,prefail?", dye stage failed before the evaluation":inject?", injected":"");
+  free(skip);free(ownm);free(bd);free(sg);memset(a,0,sizeof(*a));a->failure=prefail?52:inject?50:(R->audit.failure?R->audit.failure:51);a->dt=HUGE_VAL;return 0;}
  if(gfs_vp_mb_scalar&&!(gfs_var_pressure_get_dye_rate(R->w,B->drate)&&gfs_var_pressure_set_dye_rate(w,B->drate))){fprintf(stderr,"[DIST] rank %d: dye rate\n",rank);MPI_Abort(comm,99);}
  const double t2=MPI_Wtime();
  {static double tf=0,tl=0;static long nf_=0,nl_=0;if(B->evals++==0){tf+=t2-t1;nf_++;}else{tl+=t2-t1;nl_++;}

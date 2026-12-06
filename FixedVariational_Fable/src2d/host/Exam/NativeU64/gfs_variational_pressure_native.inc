@@ -247,7 +247,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  static int gen=-1;if(gen<0){const char*e=getenv("GFS_VAR_GRAVITY_AT_GENERATOR");gen=e&&!strcmp(e,"1");}
  const int dg=has_gravity&&gen;   /* gravity integrated in the drift */
  double (*gacc)[2]=calloc((size_t)n,sizeof(*gacc));   /* uniform-field acceleration of each generator (the operator's own, wall leverage included) */
- if(!gacc)return 0;
+ if(!gacc){if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);return 0;}      /* dist: no rank may leave alone */
  /* cells on a prescribed analytic orbit (kind 1): position and velocity are prescribed, but their weights follow
   * the rate the operator gives them, like every other cell; frozen weights next to evolving ones built a
   * mismatch layer at the edge of the evolved region (Kepler, 2026-11-27). Static padding (kind 2) stays fixed. */
@@ -255,12 +255,12 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   * of every tick with the same trapezoid weights that book -P dV into the thermal energy (booked = applied); the value
   * handed to the operator is predicted half a tick ahead, like U. */
  double *Wst=malloc((size_t)n*sizeof(double)),*wfresh=malloc((size_t)n*sizeof(double));
- if(!Wst||!wfresh)return 0;
+ if(!Wst||!wfresh){if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);return 0;}
  double *Wp=skip?malloc((size_t)n*sizeof(double)):NULL,*wdp=skip?malloc((size_t)n*sizeof(double)):NULL;
- if(skip&&(!Wp||!wdp))return 0;
+ if(skip&&(!Wp||!wdp)){if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);return 0;}
  if(skip)for(int i=0;i<n;i++){Wp[i]=b[i].W;wdp[i]=skip[i]==1?r0[i].Wdot*gfs_vp_ring_factor(b+i):0;}
  double *dacc=scalar?calloc((size_t)n,sizeof(double)):NULL,*dprev=scalar?malloc((size_t)n*sizeof(double)):NULL;
- if(scalar&&(!dacc||!dprev||!gfs_var_pressure_get_dye_rate(w,dprev))){free(dacc);free(dprev);return 0;}
+ if(scalar&&(!dacc||!dprev||!gfs_var_pressure_get_dye_rate(w,dprev))){free(dacc);free(dprev);if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);return 0;}
  int ok=bound&&Ust&&eprev&&hi&&vh&&ah&&lev&&bg&&pend&&gfs_var_cell_bounds(w,bound);
  ok=gfs_vp_dist_and(ok);
  double H=0,worst=0;int N=1,Lmax=0,ticks=0;long nfine=0;
@@ -312,6 +312,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   if(ron&&Lmax>0&&!(vp>0)&&(!cyl||solid)){
    int *lv=malloc((size_t)n*sizeof(int)),*dq=malloc((size_t)2*n*sizeof(int));unsigned char*sd=malloc((size_t)n);
    double *sig=malloc((size_t)n*sizeof(double));
+   if(gfs_vp_dist_sim&&!(lv&&dq&&sd))MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);      /* dist: the candidate loop below is collective */
    double best=.9*N;int bj=-1;
    /* REACH: in a macro step H_j a signal from a cell crosses cfl H_j / (its signal bound) cells. A cell that needs
     * finer steps makes the cells within that many rings tick with it (a held cell must not be reached by a front
@@ -462,7 +463,15 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  if(lazy){alist=malloc((size_t)n*sizeof(int));flist=malloc((size_t)n*sizeof(int));
   if(alist&&flist){for(int i=0;i<n;i++){if(act[i])alist[nal++]=i;if(!held[i])flist[nfl++]=i;}}
   else{free(alist);free(flist);alist=flist=NULL;free(act);act=NULL;lazy=0;}}
- for(int k=1;k<=N&&ok;k++){
+ /* STAGE 0 OF MPI 4.2 (2026-12-06, distributed runner only; the single-rank path is unchanged): a failure that only
+  * one rank sees inside the ticks (a patch evaluation, the closing slow part, the dye rate) no longer breaks the tick loop
+  * on that rank alone, which left the ranks in different collectives. The failed rank goes on to the next status
+  * reduction (the drift status of the next tick, or the one after the loop), so every rank stops at the same point; a
+  * failed dye stage before a whole evaluation enters that collective evaluation as failed. GFS_VAR_DIST_FAIL_PATCH=r,k
+  * and GFS_VAR_DIST_FAIL_DYE=r,k (DIAGNOSTIC) make rank r fail its k-th patch evaluation / dye stage of the run. */
+ gfs_vp_dist_prefail=0;
+ const int entered=ok;      /* the same on every rank (after the first status reduction) */
+ for(int k=1;k<=N&&(ok||(gfs_vp_dist_sim&&entered));k++){
   const double wk=k==N?.5*hf:hf;
   const int dlist=lazy&&k<N,dn=dlist?nal:n;
   for(int li=0;li<dn;li++){
@@ -563,7 +572,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   const int sub=patch&&k<N;
   gfs_var_diffusion_horizon(sub?hf:2*H);      /* patch tick: the tick; whole mesh: the ceiling of the next macro step */      /* patch tick: fresh rates for the inner cells of the patch only */
   if(sub){
-   if(R.nr>0&&!gfs_vp_region_evaluate(&R,c,cur,hf)){ok=0;why=100+R.audit.failure;break;}
+   if(R.nr>0&&(gfs_vp_dist_inject(0)||!gfs_vp_region_evaluate(&R,c,cur,hf))){ok=0;why=100+R.audit.failure;if(gfs_vp_dist_sim)continue;break;}
    for(int q=0;q<R.nr;q++)if(!held[R.cell[q]])rk[R.cell[q]]=R.r[q];
    if(getenv("GFS_VAR_BLOCK_TICK_DIAG")){      /* DIAGNOSTIC: whole-mesh rates at the same predicted state, against the patch rates of the ticked cells */
     GfsVarPressureState*tc=malloc((size_t)n*sizeof(*tc));GfsVarPressureRate*tr=malloc((size_t)n*sizeof(*tr));GfsVarPressureAudit ta;
@@ -581,9 +590,10 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     free(tc);free(tr);}
    if(scalar)for(int i=0;i<n;i++)dacc[i]+=wk*dprev[i];      /* passive scalar: rate held between whole evaluations */
   }else{
-  if(scalar){for(int i=0;i<n;i++)dye_stage[i]=dye0[i]+(dacc[i]+.5*hf*dprev[i])/b[i].m;if(!gfs_var_pressure_set_dye(w,dye_stage)){ok=0;why=5;break;}}
-  if(!gfs_vp_whole_evaluate(w,cur,rk,ak)){ok=0;why=10+ak->failure;break;}
-  if(scalar){if(!gfs_var_pressure_get_dye_rate(w,dprev)){ok=0;why=5;break;}for(int i=0;i<n;i++)dacc[i]+=wk*dprev[i];}
+  if(scalar){for(int i=0;i<n;i++)dye_stage[i]=dye0[i]+(dacc[i]+.5*hf*dprev[i])/b[i].m;
+   if(gfs_vp_dist_inject(1)||!gfs_var_pressure_set_dye(w,dye_stage)){ok=0;why=5;if(!gfs_vp_dist_sim)break;gfs_vp_dist_prefail=1;}}
+  if(!gfs_vp_whole_evaluate(w,cur,rk,ak)){if(ok)why=10+ak->failure;ok=0;break;}      /* collective: every rank fails together */
+  if(scalar){if(!gfs_var_pressure_get_dye_rate(w,dprev)){ok=0;why=5;if(gfs_vp_dist_sim)continue;break;}for(int i=0;i<n;i++)dacc[i]+=wk*dprev[i];}
   }
   ticks++;
   if(getenv("GFS_VAR_BLOCK_TICK_SUM")){      /* DIAGNOSTIC: state summary at the tick (same line with and without a patch) */
@@ -608,7 +618,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   }
   if(patch&&slow_on&&k==N&&R.nr>0){      /* closing value of the slow part: whole - patch at the closing state */
    memcpy(out,cur,(size_t)n*sizeof(*out));
-   if(!(gfs_var_diffusion_horizon(2*H),gfs_vp_region_evaluate(&R,c,out,hf))){ok=0;why=100+R.audit.failure;break;}
+   if(!(gfs_var_diffusion_horizon(2*H),!gfs_vp_dist_inject(0)&&gfs_vp_region_evaluate(&R,c,out,hf))){ok=0;why=100+R.audit.failure;if(gfs_vp_dist_sim)continue;break;}
    gfs_var_cell_bounds_set(w,bound);
    for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
     const GfsVarPressureState*st=out+i;const GfsVarPressureRate*rp=R.r+q;
@@ -649,6 +659,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   }
  }
  free(act);free(alist);free(flist);
+ if(gfs_vp_dist_sim&&patch)ok=gfs_vp_dist_and(ok);      /* stage 0: every rank enters the remainder sums below, or none (patch is the same on every rank) */
  if(ok&&patch){
   /* remainder of the energy identity (two time weights): heat of the held cells of the patch (guard rings and
    * samples), by mass */
@@ -680,8 +691,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   out[i].v[0]=vh[i][0];out[i].v[1]=vh[i][1];out[i].U=Ust[i];out[i].fraction=out[i].W;out[i].fraction_valid=1;
   if(!(out[i].U>0)||!isfinite(out[i].U)){ok=0;bad=i;why=4;break;}
  }
- ok=gfs_vp_dist_and(ok);
- if(ok&&scalar){for(int i=0;i<n;i++){dc[i]=dacc[i]/H;dye_stage[i]=dye0[i]+H*dc[i]/b[i].m;}ok=gfs_var_pressure_set_dye(w,dye_stage);}
+ if(ok&&scalar){for(int i=0;i<n;i++){dc[i]=dacc[i]/H;dye_stage[i]=dye0[i]+H*dc[i]/b[i].m;}ok=!gfs_vp_dist_inject(1)&&gfs_var_pressure_set_dye(w,dye_stage);if(!ok&&gfs_vp_dist_sim)why=5;}
+ ok=gfs_vp_dist_and(ok);      /* stage 0: the dye stage is inside the last status reduction (a rejected step resets the dye) */
  free(dacc);free(dprev);
  if(ok){
   static long calls=0;
@@ -740,7 +751,9 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  gfs_vp_dist_sim=gfs_vp_dist_mode()&&NID(s)>1?s:NULL;
  if(gfs_vp_dist_sim){gfs_vp_dist_block_free(&gfs_vp_db);
   if(!kh||cylinder){
-   fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box (stage 5)\n");MPI_Abort(MPI_COMM(s),99);}}
+   fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box (stage 5)\n");MPI_Abort(MPI_COMM(s),99);}
+  {const char*ol=getenv("GFS_VAR_OWNERSHIP_LOCAL"),*vpj=getenv("GFS_VAR_VOLUME_PROJECT");      /* per-rank sweep counts / per-rank projections */
+   if((ol&&!strcmp(ol,"1"))||(vpj&&atoi(vpj)>0)){fprintf(stderr,"[DIST] GFS_VAR_OWNERSHIP_LOCAL=1 and GFS_VAR_VOLUME_PROJECT>0 are not supported by the distributed runner\n");MPI_Abort(MPI_COMM(s),99);}}}
  if(!(rt||kh||sedov||gresho||cylinder)||!(cap>0)||(NID(s)!=1&&!gfs_vp_dist_sim)||GAS_EVOLMETHOD(s)!=3||
     Xmin_HydroExam(s)!=0||Ymin_HydroExam(s)!=0){
   fprintf(stderr,"[VAR_PRESSURE] unsupported native execution settings\n");MPI_Abort(MPI_COMM(s),99);
@@ -954,7 +967,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       {static long told=0;if((fs_used+fs_missed)>=told+1000){told=fs_used+fs_missed;fprintf(stderr,"[BLOCK_FSAL] start evaluations taken over %ld, repeated %ld\n",fs_used,fs_missed);}}
       break;}
      fprintf(stderr,"[VAR_PRESSURE_RETRY] t=%.17g block step attempt=%d failures=%d,%d\n",gfs_rk4_context_time,attempt,audit[1].failure,audit[2].failure);
-     if(scalar && !gfs_var_pressure_set_dye(w,dye_initial))break;
+     if(scalar && !gfs_var_pressure_set_dye(w,dye_initial)){if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(s),99);break;}
      if(cylinder&&!gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))break;
      if(!gfs_vp_whole_evaluate(w,b,r0,audit))break;
      if(cylinder)gfs_var_pressure_boundary_audit(w,boundary);
