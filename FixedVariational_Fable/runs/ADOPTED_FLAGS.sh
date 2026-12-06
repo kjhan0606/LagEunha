@@ -3,7 +3,11 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v227; ADOPTED_3D=solver_cd74a
+ADOPTED_1D=p38; ADOPTED_2D=v232; ADOPTED_3D=solver_cd74a
+# 2026-12-06 night (user: "기본빌드로"): 2D v232 = v227 + distributed runner (GFS_VAR_DIST=1, opt-in, periodic KH box): the block of the
+# ranks is kept across steps and the start evaluation is taken over (v229), local-tick patches across ranks, design B (v230-v232).
+# Single rank: identical to v221 in all 13 fields on the nine families and the Re 20 cylinder restart (runs/id232). The library
+# differs from v227 only in the closure sums under the rank exchange (exterior share of the own cells; zero for whole-mesh blocks).
 # 2026-12-06 evening (user: "승인. 진행해"): 2D v227 = v221 with the serial sections of the OpenMP code made parallel (v222 incidence
 # lists without a unique reverse face, v223 cylinder mode / patch path, v224 work memory kept in the heap, v225-v226 zeroing and
 # small loops, v227 test knob GFS_VAR_CQ_PAR_MIN). Same results: identical to v221 in all 13 fields on the first segment of the
