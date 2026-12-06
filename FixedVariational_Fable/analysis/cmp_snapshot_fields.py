@@ -2,7 +2,7 @@ import sys, glob, numpy as np
 sys.path.insert(0, '/gpfs/kjhan/LagForce/FixedVariational_Fable_20261125_v1/analysis')
 import kepler_score as ks
 def last(d):
-    f = sorted(glob.glob(d+"/cylmat.*.dat")+glob.glob(d+"/khout.*.dat"), key=ks.stamp)
+    f = sorted(glob.glob(d+"/cylmat.*.dat")+glob.glob(d+"/khout.*.dat")+glob.glob(d+"/rtout.*.dat"), key=ks.stamp)
     return f[-1]
 a, b = last(sys.argv[1]), last(sys.argv[2])
 A, B = ks.state(a), ks.state(b)

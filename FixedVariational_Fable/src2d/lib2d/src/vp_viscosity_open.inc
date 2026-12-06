@@ -52,7 +52,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
  static int noslip=-1,report=-1;static double prandtl=-1;
  if(prandtl<0){const char*e=getenv("GFS_VAR_PRANDTL");prandtl=e&&*e?strtod(e,NULL):0;if(!(prandtl>=0))prandtl=0;}
  const double chi=prandtl>0?w->c.gamma*nu/prandtl:nu,g1=w->c.gamma-1;
- static int cimp=-1;if(cimp<0){const char*e=getenv("GFS_VAR_CONDUCTION_IMPLICIT");cimp=!(e&&!strcmp(e,"0"));}
+ static int cimp=-1;if(cimp<0){const char*e=getenv("GFS_VAR_CONDUCTION_IMPLICIT");cimp=e&&!strcmp(e,"1");      /* default since v221 (2026-12-06): no limits; =1 restores the limits of v193-v197 */}
  const double hz=cimp?vp_diff_h:0,x0=.5;
  static double x1=-1;if(x1<0){const char*e=getenv("GFS_VAR_STRESS_LIMIT_X");x1=e?atof(e):1;if(!(x1>0))x1=1;}      /* level of the stress limit; default 1 (see the header) */
  if(noslip<0){const char*e=getenv("GFS_VAR_WALL_NOSLIP");noslip=e&&!strcmp(e,"1");e=getenv("GFS_VAR_WALL_FORCE");report=e?atoi(e):0;}

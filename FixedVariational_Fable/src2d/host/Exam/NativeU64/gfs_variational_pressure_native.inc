@@ -662,7 +662,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  if(gfs_vp_dist_sim&&patch)ok=gfs_vp_dist_and(ok);      /* stage 0: every rank enters the remainder sums below, or none (patch is the same on every rank) */
  if(ok&&patch){
   /* remainder of the energy identity (two time weights): heat of the held cells of the patch (guard rings and
-   * samples), by mass */
+   * samples) */
   /* The energy remainder is shared in proportion to the THERMAL ENERGY of the recipients (one common factor), not
    * their mass: next to a strong shock the held cells differ by many orders of magnitude in energy, and the exchange
    * that the two quadratures disagree about belongs to the cells that carry it; a cold cell cannot be driven to a
