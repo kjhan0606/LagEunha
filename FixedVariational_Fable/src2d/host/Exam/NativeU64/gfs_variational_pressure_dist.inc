@@ -328,6 +328,39 @@ static void gfs_vp_dist_block_free(GfsVpDistBlock*B){
  const long nb=B->builds;double tb[4];memcpy(tb,B->tb,sizeof(tb));memset(B,0,sizeof(*B));B->builds=nb;memcpy(B->tb,tb,sizeof(tb));
 }
 static double gfs_vp_dist_image(double x,double xb,double L){return x+L*round((xb-x)/L);}
+/* THE BLOCK IS KEPT ACROSS STEPS (v228, 2026-12-06; user approval of the same day). Until now the host migrated the
+ * particles after every step and the block (halo, region, exchange plans) was rebuilt at the first evaluation of the
+ * next one; the start evaluation of a step could then not be taken over from the end of the last step (other order,
+ * other workspace), and the distributed runner made two whole evaluations per macro step where one rank makes one.
+ * Nothing in a block needs its particles inside the box of their owner after the build: a halo copy is fetched from
+ * its owner by id and every slot is placed at the image nearest to its build position. So the block stays, and the
+ * particles stay on their ranks, while no own particle of any rank has moved further from its build position than
+ * GFS_VAR_DIST_KEEP mean spacings (default 1; the material halo is 7 spacings deep, so own cells keep at least 5
+ * spacings of evaluated neighbours; 0 = migrate and rebuild after every step, as before). The decision is taken by
+ * all ranks together after the step (gfs_vp_dist_keep_step, called by the host in place of the migration). */
+static double gfs_vp_dist_keep_limit(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST_KEEP");v=e?atof(e):1;if(!(v>=0))v=0;}return v;}
+static int gfs_vp_dist_hold=0;                /* the last step ended without a migration: the block of the runner is valid */
+static double gfs_vp_dist_disp=HUGE_VAL;      /* this rank: largest displacement of an own particle from its build position / spacing, after the step */
+static int gfs_vp_dist_lazy=0;                /* the last step ended on its last tick (no closing evaluation) */
+static int gfs_vp_dist_close=0;               /* the next step ends with a closing evaluation (a migration follows it) */
+static int gfs_vp_dist_keep_step(SimParameters*s){
+ /* A step that ended with a closing evaluation (a stop or output time, or a close requested below) is followed by the
+  * migration: the host then sees every particle on the rank of its position (output, end of the run), and the next
+  * step starts from a closed state. A step that ended on its last tick (the usual case) keeps the block while the
+  * displacement is inside the limit; beyond the limit the block is kept for one more step, which is asked to close
+  * (gfs_vp_dist_close), so that a migration never interrupts a pair of steps joined by their common tick. Beyond the
+  * limit + 1 spacing the migration is made at once. */
+ double v[2]={gfs_vp_dist_disp,gfs_vp_dist_lazy?0.:1.};gfs_vp_dist_disp=HUGE_VAL;
+ MPI_Allreduce(MPI_IN_PLACE,v,2,MPI_DOUBLE,MPI_MAX,MPI_COMM(s));
+ const double d=v[0],lim=gfs_vp_dist_keep_limit();const int closed=v[1]>0;
+ int keep=lim>0&&!closed&&d<=lim+1;
+ gfs_vp_dist_close=keep&&d>lim;
+ static long kept=0,moved=0;if(keep)kept++;else moved++;
+ if(MYID(s)==0&&(kept+moved)%20==1)fprintf(stderr,"[DIST] steps after which the block was kept %ld, migrated %ld; largest displacement since the build %.3g spacings (limit %.3g)\n",kept,moved,d,lim);
+ gfs_vp_dist_hold=keep;
+ if(!keep)gfs_vp_dist_block_free(&gfs_vp_db);
+ return keep;
+}
 static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int n,const GfsVarPressureState*st,MPI_Comm comm){
  SimParameters*s=gfs_vp_dist_sim;int rank=0,ranks=1;MPI_Comm_rank(comm,&rank);MPI_Comm_size(comm,&ranks);
  static double wsp=-1,dsp=3;

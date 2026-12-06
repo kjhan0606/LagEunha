@@ -160,6 +160,7 @@ static double gfs_material_ssprk2_mpi(SimParameters*s,
  if(gfs_vp_dist_mode()&&NID(s)>1){
   const double h=gfs_material_ssprk2_native(s,padding,neighbors,cells,linked,post);
   double hb[2]={h,-h};MPI_Allreduce(MPI_IN_PLACE,hb,2,MPI_DOUBLE,MPI_MIN,MPI_COMM(s));if(hb[0]!=-hb[1])MPI_Abort(MPI_COMM(s),99);
+  if(gfs_vp_dist_keep_step(s))return h;      /* v228: the block of the ranks is kept, the particles stay where they are */
   migrateTreeVorork4Particles(s);
   return h;
  }

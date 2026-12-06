@@ -749,7 +749,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  const int gresho=ic && !strcmp(ic,"gresho");
  /* distributed runner (gfs_variational_pressure_dist.inc): every rank runs this with its own particles */
  gfs_vp_dist_sim=gfs_vp_dist_mode()&&NID(s)>1?s:NULL;
- if(gfs_vp_dist_sim){gfs_vp_dist_block_free(&gfs_vp_db);
+ if(gfs_vp_dist_sim){if(!gfs_vp_dist_hold)gfs_vp_dist_block_free(&gfs_vp_db);gfs_vp_dist_hold=0;
   if(!kh||cylinder){
    fprintf(stderr,"[DIST] the distributed runner supports the periodic KH box (stage 5)\n");MPI_Abort(MPI_COMM(s),99);}
   {const char*ol=getenv("GFS_VAR_OWNERSHIP_LOCAL"),*vpj=getenv("GFS_VAR_VOLUME_PROJECT");      /* per-rank sweep counts / per-rank projections */
@@ -760,6 +760,10 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  }
  ptrdiff_t nn=VORO_NP(s);if(nn<=0||nn>INT_MAX)MPI_Abort(MPI_COMM(s),99);int n=(int)nn;
  treevorostressrk4particletype*p=(void*)VORORK4_TBP(s);
+ if(gfs_vp_dist_sim){      /* a kept block addresses the own particles by their place: same particles, same order, on every rank */
+  int same=!gfs_vp_db.active||gfs_vp_db.n==n;
+  if(gfs_vp_db.active&&same)for(int i=0;i<n&&same;i++)same=gfs_vp_db.lid[i]==(long long)PINDX(p+i);
+  if(!gfs_vp_dist_and(same)){fprintf(stderr,"[DIST] rank %d: the particles changed their order while the block was kept\n",MYID(s));MPI_Abort(MPI_COMM(s),99);}}
  int scalar=gfs_material_diff_enabled();
  int64_t *ids=NULL;double *data=NULL,*dc=NULL,*dye_stage=NULL,*dye_initial=NULL;
  if(scalar){
@@ -854,14 +858,20 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
   static double*fs_dye=NULL;  /* tracer values of the stored evaluation (runs with a passive scalar) */
   int fs_hit=0,fs_open=0,fs_stale=0;
   {static int on=-1;if(on<0){const char*e=getenv("GFS_VAR_BLOCK_FSAL");on=!(e&&!strcmp(e,"0"));}
-   if(on&&!gfs_vp_dist_sim&&fs_n==n&&fs_w==w&&fs_t==gfs_rk4_context_time&&gfs_vp_block_levels()>=0&&(!scalar||fs_dye)){
-    fs_hit=1;
+   /* v228: in the distributed runner too, when the block of the ranks was kept (no migration: same particles, same order,
+    * same workspaces as at the closing evaluation). Every rank takes part in the decision; one rank that does not
+    * recognise its state makes all ranks evaluate (the evaluation is collective). GFS_VAR_DIST_FSAL=0: never. */
+   static int dfs=-1;if(dfs<0){const char*e=getenv("GFS_VAR_DIST_FSAL");dfs=!(e&&!strcmp(e,"0"));}
+   const int fs_pre=on&&fs_n==n&&fs_w==w&&fs_t==gfs_rk4_context_time&&gfs_vp_block_levels()>=0&&(!scalar||fs_dye)&&(!gfs_vp_dist_sim||(dfs&&gfs_vp_db.active&&gfs_vp_db.n==n));
+   if(fs_pre||(on&&gfs_vp_dist_sim&&dfs&&gfs_vp_block_levels()>=0)){
+    fs_hit=fs_pre;
     /* passive scalar: the host re-derives the tracer from its own update and agrees with the value the closing
      * evaluation saw to 4 ulp (checked by the host at the end of every step); the stored evaluation is taken
      * over within that tolerance */
     if(scalar)for(int i=0;i<n&&fs_hit;i++)fs_hit=fabs(dye_initial[i]-fs_dye[i])<=8*DBL_EPSILON*(1+fabs(fs_dye[i]));
     for(int i=0;i<n&&fs_hit;i++)fs_hit=b[i].x[0]==fs_s[i].x[0]&&b[i].x[1]==fs_s[i].x[1]&&b[i].v[0]==fs_s[i].v[0]&&b[i].v[1]==fs_s[i].v[1]&&
      b[i].m==fs_s[i].m&&b[i].W==fs_s[i].W&&b[i].V==fs_s[i].V&&b[i].U==fs_s[i].U;
+    if(gfs_vp_dist_sim)fs_hit=gfs_vp_dist_and(fs_hit);
     if(fs_hit){memcpy(b,fs_s,(size_t)n*sizeof(*b));memcpy(r0,fs_r,(size_t)n*sizeof(*r0));audit[0]=fs_a;fs_used++;fs_open=fs_carry;}else fs_missed++;
    }
    /* state returned by a step without a closing evaluation and not recognised (reordered by the host): its stored
@@ -944,7 +954,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       * closing tick is a whole-mesh evaluation with the exterior samples of the end time, and its exterior power is
       * what the workspace reports to the next step, exactly as its rates are. */
      static int contc=-1;if(contc<0){const char*e=getenv("GFS_VAR_BLOCK_CONTINUE_CYL");contc=e&&!strcmp(e,"1");}
-     const int lazy=ok&&cont&&(!cylinder||contc)&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl);
+     const int lazy=ok&&cont&&(!cylinder||contc)&&!(vp>0)&&!(gfs_rk4_step_ceiling>0&&H>=gfs_rk4_step_ceiling*(1-1e-12))&&gfs_vp_step_worst<=1/(2*c.cfl)&&!(gfs_vp_dist_sim&&gfs_vp_dist_close);
      if(lazy){
       long double en=0;for(int i=0;i<n;i++)en+=out[i].U+.5L*out[i].m*(out[i].v[0]*out[i].v[0]+out[i].v[1]*out[i].v[1]);
       en=gfs_vp_dist_sum(en);
@@ -961,6 +971,11 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       ok=gfs_var_pressure_evaluate(w,out,rend,audit+2);
      }
      if(ok){h=H;success=1;
+      if(gfs_vp_dist_sim){double dmx=HUGE_VAL;const GfsVpDistBlock*B=&gfs_vp_db;
+       if(B->active&&B->n==n&&B->h>0){dmx=0;
+        for(int i=0;i<n;i++)for(int d=0;d<2;d++){double q=out[i].x[d]-B->xb[i][d];q-=c.L[d]*round(q/c.L[d]);if(fabs(q)>dmx)dmx=fabs(q);}
+        dmx/=B->h;}
+       gfs_vp_dist_disp=dmx;gfs_vp_dist_lazy=lazy;gfs_vp_dist_close=0;}
       fs_s=realloc(fs_s,(size_t)n*sizeof(*fs_s));fs_r=realloc(fs_r,(size_t)n*sizeof(*fs_r));
       if(scalar){fs_dye=realloc(fs_dye,(size_t)n*sizeof(double));if(fs_dye)memcpy(fs_dye,dye_stage,(size_t)n*sizeof(double));}
       if(fs_s&&fs_r&&(!scalar||fs_dye)){memcpy(fs_s,out,(size_t)n*sizeof(*out));memcpy(fs_r,rend,(size_t)n*sizeof(*rend));fs_a=audit[2];fs_n=n;fs_w=w;fs_t=gfs_rk4_context_time+h;}

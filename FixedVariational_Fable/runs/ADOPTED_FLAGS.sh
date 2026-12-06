@@ -3,7 +3,12 @@
 # src2d/host/.../gfs_variational_pressure_native.inc, src_amg/gfs_variational3d_evolve.inc): a run without any switch gives the
 # adopted algorithm; this file documents the set and keeps older launch scripts explicit. GFS_VAR_ARCHIVED_DEFAULTS=1 restores
 # the archived meaning of unset switches. Builds: 1D src1d/build/$ADOPTED_1D, 2D build2d/$ADOPTED_2D, 3D build/$ADOPTED_3D.
-ADOPTED_1D=p38; ADOPTED_2D=v221; ADOPTED_3D=solver_cd74a
+ADOPTED_1D=p38; ADOPTED_2D=v227; ADOPTED_3D=solver_cd74a
+# 2026-12-06 evening (user: "승인. 진행해"): 2D v227 = v221 with the serial sections of the OpenMP code made parallel (v222 incidence
+# lists without a unique reverse face, v223 cylinder mode / patch path, v224 work memory kept in the heap, v225-v226 zeroing and
+# small loops, v227 test knob GFS_VAR_CQ_PAR_MIN). Same results: identical to v221 in all 13 fields on the first segment of the
+# nine families and on the Re 20 cylinder restart (runs/id222, id225, id226, id227). 16 threads: cylinder 2.7x -> 8.8x, KH 5.4x -> 6.0x
+# against one thread (runs/scaling221/scaling_v226.txt). GFS_VAR_INC_PAIRED=1, GFS_VAR_MALLOC_HEAP=0 restore the old paths.
 # 2026-12-06 (user: "1: 승인"): 2D v221 = v220 (v218 + failure-safe ticks of the distributed runner, single rank unchanged) with the
 # solid-body diffusion limits of v193-v197 OFF by default (GFS_VAR_CONDUCTION_IMPLICIT=1 restores them; GFS_VAR_VISCOSITY_NU runs only).
 # Identity (runs/id221, Slurm 490987): v221 = v218 in all 13 fields on the first segment of the nine families; Re 20 cylinder
