@@ -1,0 +1,146 @@
+stacks_cyl_n16.txt: samples 111, mean running threads 3.4 of 16
+  main thread inside a parallel region: 29 samples (26 %), mean running 5.7
+  main thread in serial code:           82 samples (74 %)
+  -- serial code, by function (innermost < caller):
+      18.0 %  face_response_rhs_body < gfs_var_pressure_evaluate_trial
+       9.0 %  kinetic_trace_transpose_serial < material_fraction_response.constprop.0
+       6.3 %  vp_squeeze_factor.isra.0 < vp_cyl_pair_viscosity
+       6.3 %  vp_pair_q < vp_cyl_pair_viscosity
+       5.4 %  material_fraction_response.constprop.0 < face_response_rhs_body
+       4.5 %  vp_cyl_pair_viscosity < face_response_rhs_body
+       2.7 %  gfs_vp_block_kdk < gfs_variational_pressure_native_body
+       2.7 %  shared_make_par < material_fraction_response.constprop.0
+       1.8 %  local_slip < material_fraction_response.constprop.0
+       1.8 %  vp_cyl_pair_viscosity_open < face_response_rhs_body
+       1.8 %  gfs_var_pressure_cylinder < gfs_vp_cylinder_boundary
+       1.8 %  vp_cyl_fit_velocity < face_response_rhs_body
+  -- parallel regions, by function (innermost < caller):
+       9.0 %  pthread_cond_wait@@GLIBC_2.3.2 < void
+       2.7 %  sort2Ddrad2 < Voro2D_FindVC
+       1.8 %  Voro2D_FindVC < Voro2D_FindVCPowerStrict
+       1.8 %  local_slip._omp_fn.3 < local_slip
+       1.8 %  coupled_frequency._omp_fn.9 < material_fraction_response.constprop.0
+       0.9 %  vp_incidence._omp_fn.0 < vp_incidence.isra.0
+       0.9 %  fv_finish_face < fv_native_cell
+       0.9 %  face_shapes._omp_fn.0 < face_shapes
+       0.9 %  fv_point < fv_native_cell
+       0.9 %  local_slip._omp_fn.4 < local_slip
+       0.9 %  Voro2D_FindIntersection < CreateNewCorner
+       0.9 %  shared_residual._omp_fn.0 < local_slip
+
+stacks_cyl_n1.txt: samples 370, mean running threads 1.0 of 1
+  main thread inside a parallel region: 261 samples (71 %), mean running 1.0
+  main thread in serial code:           109 samples (29 %)
+  -- serial code, by function (innermost < caller):
+       8.1 %  face_response_rhs_body < gfs_var_pressure_evaluate_trial
+       4.1 %  kinetic_trace_transpose_serial < material_fraction_response.constprop.0
+       3.2 %  shared_make_par < material_fraction_response.constprop.0
+       2.2 %  vp_squeeze_factor.isra.0 < vp_cyl_pair_viscosity
+       1.9 %  material_fraction_response.constprop.0 < face_response_rhs_body
+       1.6 %  vp_cyl_pair_viscosity < face_response_rhs_body
+       0.8 %  gfs_material_cylinder_padding < gfs_vp_cylinder_boundary
+       0.8 %  vp_pair_q < vp_cyl_pair_viscosity
+       0.5 %  RunCylinder < main
+       0.5 %  gfs_vp_block_kdk < gfs_variational_pressure_native_body
+       0.5 %  local_slip < material_fraction_response.constprop.0
+       0.5 %  gfs_variational_pressure_native_body.extracted.1354 < gfs_variational_pressure_native_body
+  -- parallel regions, by function (innermost < caller):
+      15.9 %  Voro2D_FindVC < Voro2D_FindVCPowerStrict
+       5.4 %  sort2Ddrad2 < Voro2D_FindVC
+       4.9 %  fv_native_cell < vp_cylinder_geometry._omp_fn.0
+       4.3 %  coupled_frequency._omp_fn.5 < material_fraction_response.constprop.0
+       4.1 %  shared_make_par._omp_fn.2 < shared_make_par
+       3.8 %  vp_cyl_fit_velocity._omp_fn.0 < vp_cyl_fit_velocity
+       2.7 %  face_shapes._omp_fn.0 < face_shapes
+       2.4 %  local_slip._omp_fn.3 < local_slip
+       2.2 %  Voro2D_FindIntersection < CreateNewCorner
+       1.9 %  fv_finish_face < fv_native_cell
+       1.9 %  fv_cell_moments < vp_cylinder_geometry._omp_fn.0
+       1.9 %  shared_pairs._omp_fn.1 < shared_pairs
+
+stacks_sedov_n16.txt: samples 62, mean running threads 6.5 of 16
+  main thread inside a parallel region: 38 samples (61 %), mean running 6.6
+  main thread in serial code:           24 samples (39 %)
+  -- serial code, by function (innermost < caller):
+       9.7 %  face_response_rhs_body < gfs_var_pressure_evaluate_trial
+       6.5 %  shared_make_par < material_fraction_response.constprop.0
+       6.5 %  material_fraction_response.constprop.0 < face_response_rhs_body
+       1.6 %  clock_nanosleep@GLIBC_2.2.5 < usleep
+       1.6 %  shared_make_serial < shared_make_par
+       1.6 %  vp_pair_q < vp_cyl_pair_viscosity
+       1.6 %  vp_cyl_pair_viscosity < face_response_rhs_body
+       1.6 %  vp_cyl_pair_viscosity_open < face_response_rhs_body
+       1.6 %  fv_boxw_build < vp_geometry
+       1.6 %  gfs_vp_block_kdk < gfs_variational_pressure_native_body
+       1.6 %  shared_pairs < shared_constrained
+       1.6 %  gfs_var_pressure_cylinder < gfs_var_pressure_region
+  -- parallel regions, by function (innermost < caller):
+      24.2 %  pthread_cond_wait@@GLIBC_2.3.2 < void
+       4.8 %  Voro2D_Trim_Corner < Voro2D_FindVC
+       4.8 %  pthread_cond_signal@@GLIBC_2.3.2 < void
+       4.8 %  coupled_frequency._omp_fn.8 < material_fraction_response.constprop.0
+       4.8 %  Voro2D_FindVC < Voro2D_FindVCPowerStrict
+       3.2 %  vp_cyl_pair_viscosity < face_response_rhs_body._omp_fn.3
+       1.6 %  face_shapes._omp_fn.0 < face_shapes
+       1.6 %  void < kmp_flag_64<false,
+       1.6 %  face_response_rhs_body._omp_fn.0 < face_response_rhs_body
+       1.6 %  kinetic_trace_transpose._omp_fn.3 < material_fraction_response.constprop.0
+       1.6 %  local_slip < material_fraction_response.constprop.0
+       1.6 %  certified_previous_faces < geometry_export._omp_fn.0
+
+stacks_noh_n16.txt: samples 38, mean running threads 5.1 of 16
+  main thread inside a parallel region: 22 samples (58 %), mean running 5.2
+  main thread in serial code:           16 samples (42 %)
+  -- serial code, by function (innermost < caller):
+      10.5 %  vp_cyl_pair_viscosity < face_response_rhs_body
+       5.3 %  vp_pair_q < vp_cyl_pair_viscosity
+       5.3 %  vp_squeeze_factor.isra.0 < vp_cyl_pair_viscosity
+       5.3 %  face_response_rhs_body < gfs_var_pressure_evaluate_trial
+       2.6 %  clock_nanosleep@GLIBC_2.2.5 < usleep
+       2.6 %  vp_cyl_pair_viscosity_open < face_response_rhs_body
+       2.6 %  material_fraction_response.constprop.0 < face_response_rhs_body
+       2.6 %  kinetic_trace_transpose_serial < material_fraction_response.constprop.0
+       2.6 %  gfs_vp_region_count < gfs_vp_block_kdk
+       2.6 %  gfs_vp_block_kdk < gfs_variational_pressure_native_body
+  -- parallel regions, by function (innermost < caller):
+      15.8 %  Voro2D_FindVC < Voro2D_FindVCPowerStrict
+      13.2 %  pthread_cond_wait@@GLIBC_2.3.2 < void
+       5.3 %  coupled_frequency._omp_fn.5 < material_fraction_response.constprop.0
+       5.3 %  coupled_frequency._omp_fn.7 < material_fraction_response.constprop.0
+       5.3 %  pthread_cond_signal@@GLIBC_2.3.2 < void
+       2.6 %  shared_residual._omp_fn.0 < local_slip_serial
+       2.6 %  coupled_frequency._omp_fn.9 < material_fraction_response.constprop.0
+       2.6 %  gfs_var_level_limit._omp_fn.1 < gfs_var_level_limit
+       2.6 %  vp_cyl_pair_viscosity < face_response_rhs_body._omp_fn.3
+       2.6 %  sort2Ddrad2 < Voro2D_FindVC
+
+stacks_khi_n16.txt: samples 66, mean running threads 7.2 of 16
+  main thread inside a parallel region: 32 samples (48 %), mean running 7.4
+  main thread in serial code:           34 samples (52 %)
+  -- serial code, by function (innermost < caller):
+      10.6 %  shared_make_par < material_fraction_response.constprop.0
+       9.1 %  face_response_rhs_body < gfs_var_pressure_evaluate_trial
+       6.1 %  gfs_vp_block_kdk < gfs_variational_pressure_native_body
+       4.5 %  material_fraction_response.constprop.0 < face_response_rhs_body
+       3.0 %  vp_squeeze_factor.isra.0 < vp_cyl_pair_viscosity
+       3.0 %  local_slip < shared_constrained
+       3.0 %  gfs_var_pressure_evaluate_trial < gfs_var_pressure_evaluate
+       3.0 %  shared_make_serial < shared_make_par
+       1.5 %  clock_nanosleep@GLIBC_2.2.5 < usleep
+       1.5 %  fv_boxw_build < vp_geometry
+       1.5 %  shared_constrained < material_fraction_response.constprop.0
+       1.5 %  pthread_cond_wait@@GLIBC_2.3.2 < void
+  -- parallel regions, by function (innermost < caller):
+       9.1 %  pthread_cond_wait@@GLIBC_2.3.2 < void
+       7.6 %  coupled_frequency._omp_fn.5 < material_fraction_response.constprop.0
+       3.0 %  coupled_frequency._omp_fn.8 < material_fraction_response.constprop.0
+       3.0 %  vp_cyl_pair_viscosity < face_response_rhs_body._omp_fn.3
+       3.0 %  local_slip._omp_fn.3 < local_slip
+       3.0 %  kinetic_trace_transpose._omp_fn.3 < material_fraction_response.constprop.0
+       1.5 %  fv_point < certified_previous_faces
+       1.5 %  shared_make_par._omp_fn.2 < shared_make_par
+       1.5 %  coupled_frequency._omp_fn.1 < material_fraction_response.constprop.0
+       1.5 %  certified_previous_faces < geometry_export._omp_fn.0
+       1.5 %  vp_cyl_fit_velocity._omp_fn.0 < vp_cyl_fit_velocity
+       1.5 %  local_slip._omp_fn.4 < local_slip
+

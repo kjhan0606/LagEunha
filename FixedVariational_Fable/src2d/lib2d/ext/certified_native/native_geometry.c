@@ -109,6 +109,7 @@ static int fv_localw_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_F
 static double *fv_boxw_build(const GfsFvMesh *m,const int nc[3],const int *head,const int *next){
     const int dim=m->dim;const long total=(long)nc[0]*nc[1]*nc[2];
     double *out=fv_memory(NULL,3*(size_t)total*sizeof(double)),*base=fv_memory(NULL,2*(size_t)total*sizeof(double)),*tmp=base+total;
+    #pragma omp parallel for schedule(static) if(total>4096)
     for(long c=0;c<total;c++){double mx=-HUGE_VAL;for(int j=head[c];j>=0;j=next[j])if(m->cell[j].W>mx)mx=m->cell[j].W;base[c]=mx;}
     const long str[3]={1,nc[0],(long)nc[0]*nc[1]};
     for(int k=0;k<3;k++){
@@ -116,6 +117,7 @@ static double *fv_boxw_build(const GfsFvMesh *m,const int nc[3],const int *head,
         memcpy(dst,src,(size_t)total*sizeof(double));
         for(int a=0;a<dim;a++){
             memcpy(tmp,dst,(size_t)total*sizeof(double));
+            #pragma omp parallel for schedule(static) if(total>4096)
             for(long c=0;c<total;c++){
                 const int ia=(int)((c/str[a])%nc[a]);double mx=tmp[c];
                 for(int sg=-1;sg<=1;sg+=2){

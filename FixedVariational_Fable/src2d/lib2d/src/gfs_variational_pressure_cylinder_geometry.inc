@@ -5,8 +5,11 @@
 int gfs_var_pressure_cylinder(GfsVarPressureWorkspace*w,int nt,
  const GfsVarPressureState*sites,const int*alias,double h){
  if(!w||nt<=w->c.n||!sites||!alias||!(h>0)||w->c.gravity[0]!=0||w->c.gravity[1]!=0)return 0;
- for(int j=0;j<nt;j++)if(alias[j]>=w->c.n||!isfinite(sites[j].x[0])||!isfinite(sites[j].x[1])||
-   !(sites[j].m>0)||!(sites[j].V>0)||!(sites[j].P>0))return 0;
+ {int sbad=0;
+  #pragma omp parallel for schedule(static) reduction(|:sbad) if(nt>4096)
+  for(int j=0;j<nt;j++)if(alias[j]>=w->c.n||!isfinite(sites[j].x[0])||!isfinite(sites[j].x[1])||
+    !(sites[j].m>0)||!(sites[j].V>0)||!(sites[j].P>0))sbad=1;
+  if(sbad)return 0;}
  /* Only prescribed geometry/alias changes invalidate geometry caches.
   * The owned x/W equality checks remain in vp_geometry and vp_closure.
   * Boundary pressure and velocity are always recopied and reevaluated. */
@@ -22,7 +25,10 @@ int gfs_var_pressure_cylinder(GfsVarPressureWorkspace*w,int nt,
   if(a<0&&sites[j].W!=w->sites[j].W)weight_changed=1;
  }
  if(w->nt!=nt){w->sites=fv_memory(w->sites,nt*sizeof(*sites));w->alias=fv_memory(w->alias,nt*sizeof(int));}
- memcpy(w->sites,sites,nt*sizeof(*sites));memcpy(w->alias,alias,nt*sizeof(int));
+ if(nt>4096){
+  #pragma omp parallel for schedule(static)
+  for(int j=0;j<nt;j++){memcpy(w->sites+j,sites+j,sizeof(*sites));w->alias[j]=alias[j];}
+ }else{memcpy(w->sites,sites,nt*sizeof(*sites));memcpy(w->alias,alias,nt*sizeof(int));}
  w->nt=nt;w->h=h;w->cylinder=1;
  if(changed)w->geometry_valid=w->nearest_valid=0;
  else if(weight_changed)w->geometry_valid=0;

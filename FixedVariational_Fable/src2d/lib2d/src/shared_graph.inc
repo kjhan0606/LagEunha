@@ -151,14 +151,14 @@ static void shared_free(SharedGraph*g){
 static int shared_make_serial(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
                        FaceShapeCell*c,SharedGraph*g){
  int n=w->c.n,ne=w->row[n];g->n=n;
- #define SH_ALLOC(p,num) g->p=calloc((size_t)(num),sizeof(*g->p));if(!g->p)return 0
+ #define SH_ALLOC(p,num) g->p=vp_calloc((size_t)(num),sizeof(*g->p));if(!g->p)return 0
  SH_ALLOC(row,n+1);SH_ALLOC(col,ne+n);SH_ALLOC(mat,ne+n);SH_ALLOC(work,ne+n);
  SH_ALLOC(fixed,n);SH_ALLOC(rhs,2*n);SH_ALLOC(sol,2*n);SH_ALLOC(lower,n);SH_ALLOC(upper,n);
  SH_ALLOC(kin,n);SH_ALLOC(rate,n);SH_ALLOC(lambda,n);SH_ALLOC(diag,n);SH_ALLOC(trace,n);
  SH_ALLOC(drive,n);SH_ALLOC(edge,ne);SH_ALLOC(peff,n);
  SH_ALLOC(gdot,ne+1);SH_ALLOC(sr,ne+1);SH_ALLOC(lam,ne+1);SH_ALLOC(load,n);SH_ALLOC(pair,n);SH_ALLOC(pairedge,n);
  {int nxe=0;
-  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>2048)
+  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>vp_par_min())
   for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
   SH_ALLOC(xedge,nxe+1);SH_ALLOC(slipz,2*ne+2);SH_ALLOC(xslipz,2*nxe+2);}
  #undef SH_ALLOC
@@ -351,16 +351,16 @@ static int shared_make_serial(GfsVarPressureWorkspace*w,const GfsVarPressureStat
 static int shared_make_par(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
                        FaceShapeCell*c,SharedGraph*g){
  {static int sm=-1;if(sm<0){const char*e=getenv("GFS_VAR_SERIAL_MAKE");sm=e&&!strcmp(e,"1");}
-  if(sm||w->c.n<=2048||vp_trace_split()==4||vp_trace_split()==5)return shared_make_serial(w,s,c,g);}
+  if(sm||w->c.n<=vp_par_min()||vp_trace_split()==4||vp_trace_split()==5)return shared_make_serial(w,s,c,g);}
  int n=w->c.n,ne=w->row[n];g->n=n;
- #define SH_ALLOC(p,num) g->p=calloc((size_t)(num),sizeof(*g->p));if(!g->p)return 0
+ #define SH_ALLOC(p,num) g->p=vp_calloc((size_t)(num),sizeof(*g->p));if(!g->p)return 0
  SH_ALLOC(row,n+1);SH_ALLOC(col,ne+n);SH_ALLOC(mat,ne+n);SH_ALLOC(work,ne+n);
  SH_ALLOC(fixed,n);SH_ALLOC(rhs,2*n);SH_ALLOC(sol,2*n);SH_ALLOC(lower,n);SH_ALLOC(upper,n);
  SH_ALLOC(kin,n);SH_ALLOC(rate,n);SH_ALLOC(lambda,n);SH_ALLOC(diag,n);SH_ALLOC(trace,n);
  SH_ALLOC(drive,n);SH_ALLOC(edge,ne);SH_ALLOC(peff,n);
  SH_ALLOC(gdot,ne+1);SH_ALLOC(sr,ne+1);SH_ALLOC(lam,ne+1);SH_ALLOC(load,n);SH_ALLOC(pair,n);SH_ALLOC(pairedge,n);
  {int nxe=0;
-  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>2048)
+  #pragma omp parallel for schedule(static) reduction(+:nxe) if(n>vp_par_min())
   for(int i=0;i<n;i++)for(int k=0;k<w->mesh.geometry[i].faces;k++)nxe+=w->mesh.geometry[i].face[k].j>=n;
   SH_ALLOC(xedge,nxe+1);SH_ALLOC(slipz,2*ne+2);SH_ALLOC(xslipz,2*nxe+2);}
  #undef SH_ALLOC
@@ -603,11 +603,14 @@ static int shared_make_par(GfsVarPressureWorkspace*w,const GfsVarPressureState*s
   * on the generators (kinetic_trace_transpose is skipped). Motivation: in sustained shear the kinematic
   * target transports the face offsets with the fluid (d(Wi-Wj)/dt contains 2 (Wi-Wj) n.S.n) and the weights
   * grow with the strain; in a cold disc nothing restores them (Kepler, runs/JOBS.txt). */
- for(int i=0;i<n;i++){
-  if(!(g->diag[i]>0))return 0;
-  if(vp_no_kinematic())g->trace[i]=0;
-  g->mat[g->row[i]]=g->diag[i];g->drive[i]=g->trace[i]+c[i].drive;
- }
+ {const int nokin=vp_no_kinematic();int dbad=0;
+  #pragma omp parallel for schedule(static) reduction(|:dbad) if(n>vp_par_min())
+  for(int i=0;i<n;i++){
+   if(!(g->diag[i]>0)){dbad=1;continue;}
+   if(nokin)g->trace[i]=0;
+   g->mat[g->row[i]]=g->diag[i];g->drive[i]=g->trace[i]+c[i].drive;
+  }
+  if(dbad)return 0;}
  /* Fixed-weight variational (GFS_VAR_FIXED_WEIGHT=1), same as the 3D LAG3D_VAR_FIXED_WEIGHT:
   * removing both loads gives rate = kin = 0, so the weights keep their stored values. */
  {static int fixed_weight=-1;
@@ -678,7 +681,7 @@ static int shared_full_serial(SharedGraph*g){
 static int shared_full(SharedGraph*g){
  if(g->frow)return 1;
  const int n=g->n;
- if(!vp_inc_ok||n!=vp_inc_n||n<=2048)return shared_full_serial(g);
+ if(!vp_inc_ok||n!=vp_inc_n||n<=vp_par_min())return shared_full_serial(g);
  int*low=malloc((size_t)(n+1)*sizeof(int));if(!low)return shared_full_serial(g);
  #pragma omp parallel for schedule(static)
  for(int t=0;t<n;t++){int c=0,last=-1;
@@ -709,7 +712,7 @@ static int shared_full(SharedGraph*g){
 /* res = b - diag u - (off-diagonal part) u, row-wise in parallel; same bits as the serial edge loop */
 static void shared_residual(const SharedGraph*g,const double*b,const double*u,double*res){
  const int n=g->n;
- #pragma omp parallel for schedule(static) if(n>2048)
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
  for(int i=0;i<n;i++){
   double r=b[i]-g->diag[i]*u[i];
   for(int k=g->frow[i];k<g->frow[i+1];k++)r-=g->fmat[k]*u[g->fcol[k]];
@@ -718,17 +721,18 @@ static void shared_residual(const SharedGraph*g,const double*b,const double*u,do
 }
 static double shared_edge_K(const SharedEdge e){const double d=e.f->distance;return e.f->area*(e.left_z+e.right_z)/(4*d*d);}
 static void shared_pairs(SharedGraph*g){
- #pragma omp parallel for schedule(static) if(g->n>2048)
+ #pragma omp parallel for schedule(static) if(g->n>vp_par_min())
  for(int i=0;i<g->n;i++){g->pair[i]=-1;g->pairedge[i]=-1;}
  if(!vp_pair_block())return;
  /* 2026-12-02: the test K > diag/2 in parallel; the greedy assignment then visits the candidates in edge order */
- unsigned char*cand=g->nf>2048?malloc((size_t)g->nf):NULL;
+ unsigned char*cand=g->nf>vp_par_min()?malloc((size_t)g->nf):NULL;
  if(cand){
   #pragma omp parallel for schedule(static)
   for(int k=0;k<g->nf;k++){const SharedEdge e=g->edge[k];const double K=shared_edge_K(e);
    cand[k]=!(e.i==e.j||!(K>.5*fmax(g->diag[e.i],g->diag[e.j])));}
  }
  for(int k=0;k<g->nf;k++){
+  if(cand&&!(k&7)&&k+8<=g->nf){unsigned long long z;memcpy(&z,cand+k,8);if(!z){k+=7;continue;}}
   const SharedEdge e=g->edge[k];
   if(cand){if(!cand[k])continue;}
   else{const double K=shared_edge_K(e);if(e.i==e.j||!(K>.5*fmax(g->diag[e.i],g->diag[e.j])))continue;}
@@ -739,7 +743,7 @@ static void shared_pairs(SharedGraph*g){
 }
 /* x = D_b^-1 res */
 static void shared_block_solve(const SharedGraph*g,const double*res,double*x){
- #pragma omp parallel for schedule(static) if(g->n>2048)
+ #pragma omp parallel for schedule(static) if(g->n>vp_par_min())
  for(int i=0;i<g->n;i++){
   const int j=g->pair[i];
   if(j<0){x[i]=res[i]/g->diag[i];continue;}
@@ -753,7 +757,7 @@ static void shared_block_solve(const SharedGraph*g,const double*res,double*x){
  * and loads being evaluated a second time. Only what local_slip and shared_pairs read is filled. */
 static int shared_slip_graph_serial(const SharedGraph*g,SharedGraph*g2){
  const int n=g->n;
- #define SL_ALLOC(p,num) g2->p=calloc((size_t)(num),sizeof(*g2->p));if(!g2->p)return 0
+ #define SL_ALLOC(p,num) g2->p=vp_calloc((size_t)(num),sizeof(*g2->p));if(!g2->p)return 0
  SL_ALLOC(row,n+1);SL_ALLOC(col,g->nz+1);SL_ALLOC(mat,g->nz+1);SL_ALLOC(diag,n);SL_ALLOC(edge,g->nf+1);SL_ALLOC(xedge,g->nx+1);
  SL_ALLOC(rhs,2*n);SL_ALLOC(sol,2*n);SL_ALLOC(peff,n);SL_ALLOC(load,n);SL_ALLOC(pair,n);SL_ALLOC(pairedge,n);
  #undef SL_ALLOC
@@ -791,13 +795,23 @@ static int shared_slip_graph_serial(const SharedGraph*g,SharedGraph*g2){
 /* 2026-12-02: rows of the slip graph per row in parallel, diagonals gathered per cell in edge order (incidence lists) */
 static int shared_slip_graph(const SharedGraph*g,SharedGraph*g2){
  const int n=g->n;
- if(!vp_inc_ok||n!=vp_inc_n||g->nx||n<=2048)return shared_slip_graph_serial(g,g2);
- #define SL_ALLOC(p,num) g2->p=calloc((size_t)(num),sizeof(*g2->p));if(!g2->p)return 0
+ {static int xs=-1;if(xs<0){const char*e=getenv("GFS_VAR_SLIP_EXT_SERIAL");xs=e&&!strcmp(e,"1");}
+  if(!vp_inc_ok||n!=vp_inc_n||(g->nx&&xs)||n<=vp_par_min())return shared_slip_graph_serial(g,g2);}
+ #define SL_ALLOC(p,num) g2->p=vp_calloc((size_t)(num),sizeof(*g2->p));if(!g2->p)return 0
  SL_ALLOC(row,n+1);SL_ALLOC(col,g->nz+1);SL_ALLOC(mat,g->nz+1);SL_ALLOC(diag,n);SL_ALLOC(edge,g->nf+1);SL_ALLOC(xedge,g->nx+1);
  SL_ALLOC(rhs,2*n);SL_ALLOC(sol,2*n);SL_ALLOC(peff,n);SL_ALLOC(load,n);SL_ALLOC(pair,n);SL_ALLOC(pairedge,n);
  #undef SL_ALLOC
  g2->n=n;g2->nf=g->nf;g2->nx=g->nx;g2->nz=g->nz;
  memcpy(g2->row,g->row,(size_t)(n+1)*sizeof(int));memcpy(g2->col,g->col,(size_t)g->nz*sizeof(int));
+ /* v223 (2026-12-06): faces to prescribed exterior samples (the cylinder, and every patch of the local ticks) no longer
+  * send the whole routine to the serial one. They add to the diagonal of their cell before any edge does, in their
+  * order, as in the serial routine. GFS_VAR_SLIP_EXT_SERIAL=1: the serial routine. */
+ for(int k=0;k<g->nx;k++){
+  SharedEdge e=g->xedge[k];e.left_z=g->xslipz[2*k];e.right_z=g->xslipz[2*k+1];g2->xedge[k]=e;
+  const double Z=e.f->area*(e.left_z+e.right_z),inv=0.5/e.f->distance,K=Z*inv*inv;
+  if(!(K>0&&isfinite(K)))return 0;
+  g2->diag[e.i]+=K;
+ }
  const long T=vp_fo[n];int*ek=malloc((size_t)(T+1)*sizeof(int));if(!ek)return 0;
  int bad=0;
  #pragma omp parallel for schedule(static)
@@ -848,7 +862,7 @@ static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,d
   }
   shared_block_solve(g,res,x);
   if(vp_halo_sync){vp_halo_sync(vp_halo_ctx,x);if(vp_halo_abort)break;}
-  #pragma omp parallel for schedule(static) if(n>2048)
+  #pragma omp parallel for schedule(static) if(n>vp_par_min())
   for(int i=0;i<n;i++)y[i]+=.5*x[i];   /* x = x_it */
   if(2*it<sweeps)for(int i=0;i<n;i++){
    const int j=g->pair[i];
@@ -877,13 +891,29 @@ static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,d
 static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*res,double*x,double*y,double*heat,long double*xheat){
  const int n=g->n,nf=g->nf;
  {static int ss=-1;if(ss<0){const char*e=getenv("GFS_VAR_SERIAL_SLIP");ss=e&&!strcmp(e,"1");}
-  if(ss||n<=2048||!g->frow){local_slip_serial(g,sweeps,load,res,x,y,heat,xheat);return;}}
- int*ioff=calloc((size_t)n+1,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int)),*pos=malloc((size_t)(n+1)*sizeof(int));
+  if(ss||n<=vp_par_min()||!g->frow){local_slip_serial(g,sweeps,load,res,x,y,heat,xheat);return;}}
+ int*ioff=vp_calloc((size_t)n+1,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int)),*pos=malloc((size_t)(n+1)*sizeof(int));
  double*hf=malloc((size_t)(nf+1)*sizeof(double));
  if(!ioff||!inc||!pos||!hf){free(ioff);free(inc);free(pos);free(hf);local_slip_serial(g,sweeps,load,res,x,y,heat,xheat);return;}
- for(int k=0;k<nf;k++){ioff[g->edge[k].i+1]++;ioff[g->edge[k].j+1]++;}
+ /* v223: counted and filled in parallel, then each list put in the order of the edge index (the serial order) */
+ #pragma omp parallel for schedule(static)
+ for(int k=0;k<nf;k++){
+  #pragma omp atomic
+  ioff[g->edge[k].i+1]++;
+  #pragma omp atomic
+  ioff[g->edge[k].j+1]++;}
  for(int i=0;i<n;i++){ioff[i+1]+=ioff[i];pos[i]=ioff[i];}
- for(int k=0;k<nf;k++){inc[pos[g->edge[k].i]++]=2*k;inc[pos[g->edge[k].j]++]=2*k+1;}
+ #pragma omp parallel for schedule(static)
+ for(int k=0;k<nf;k++){int a,b;
+  #pragma omp atomic capture
+  a=pos[g->edge[k].i]++;
+  inc[a]=2*k;
+  #pragma omp atomic capture
+  b=pos[g->edge[k].j]++;
+  inc[b]=2*k+1;}
+ #pragma omp parallel for schedule(static)
+ for(int t=0;t<n;t++){int*e=inc+ioff[t];const int m=ioff[t+1]-ioff[t];
+  for(int a=1;a<m;a++){const int x=e[a];int b=a-1;while(b>=0&&e[b]>x){e[b+1]=e[b];b--;}e[b+1]=x;}}
  long double xh=0;
  #pragma omp parallel for schedule(static)
  for(int i=0;i<n;i++){y[i]=0;heat[i]=0;}
@@ -1016,7 +1046,7 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
    shared_residual(g,g->trace,g->kin,res);
    shared_block_solve(g,res,x);
    if(vp_halo_sync){vp_halo_sync(vp_halo_ctx,x);if(vp_halo_abort)break;}
-   #pragma omp parallel for schedule(static) if(n>2048)
+   #pragma omp parallel for schedule(static) if(n>vp_par_min())
    for(int i=0;i<n;i++)g->kin[i]+=.5*x[i];
   }
   /* GFS_VAR_VOLUME_CORRECT=m (DIAGNOSTIC, frozen-state audit, no transpose yet; Astra consultation 4 candidate 2): m damped

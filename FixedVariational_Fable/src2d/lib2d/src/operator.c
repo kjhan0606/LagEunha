@@ -1,5 +1,7 @@
 /* Existing native Laguerre geometry and existing pressure law, with their
  * complete variational derivatives. No added weight inertia/shape energy. */
+#include <malloc.h>
+#include <limits.h>
 #include "gfs_variational_pressure2d.h"
 #include "gfs_variational_core.h"
 #include "gfs_velocity_fit.h"
@@ -10,6 +12,29 @@
 #include "gfs_variational_pressure_cuda.h"
 #include "vp_box_cuda.h"
 #endif
+/* GFS_VAR_PAR_MIN (default 2048): a loop over n cells or faces runs in parallel, and the per-cell gathers of the
+ * incidence lists are used, when n is larger than this. One number for every such loop of the operator (it was the
+ * literal 2048 in each of them). The results do not depend on it (each parallel loop gives the bits of its serial
+ * loop); it decides only whether a patch of the local ticks, a few hundred to a few thousand cells, is worth the
+ * start of the threads. */
+static int vp_par_min(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_PAR_MIN");v=e?atoi(e):2048;if(v<0)v=0;}return v;}
+/* v225 (2026-12-06): calloc for the work arrays of an evaluation, cleared by all threads. With the memory kept in the
+ * heap (above) calloc clears recycled memory itself, in the calling thread: tens of megabytes at every evaluation of a
+ * 1e5-cell mesh. */
+static void vp_zero(void*p,size_t bytes){
+ if(bytes<((size_t)1<<19)){memset(p,0,bytes);return;}
+ const long nb=(long)((bytes+65535)>>16);
+ #pragma omp parallel for schedule(static)
+ for(long b=0;b<nb;b++){const size_t o=(size_t)b<<16;memset((char*)p+o,0,bytes-o<65536?bytes-o:65536);}
+}
+static void*vp_calloc(size_t num,size_t size){
+ const size_t bytes=num*size;void*p=malloc(bytes?bytes:1);if(!p)return NULL;
+ if(bytes<((size_t)1<<19)){memset(p,0,bytes);return p;}
+ const long nb=(long)((bytes+65535)>>16);
+ #pragma omp parallel for schedule(static)
+ for(long b=0;b<nb;b++){const size_t o=(size_t)b<<16;memset((char*)p+o,0,bytes-o<65536?bytes-o:65536);}
+ return p;
+}
 
 /* Export each native face endpoint. The old visualization export encodes
  * unit-periodic image owners; this one also supports RT reflecting walls
@@ -251,9 +276,38 @@ static int vp_closure(GfsVarPressureWorkspace*w,GfsVarPressureState*s,GfsVarPres
   }else{
     fprintf(stderr,"[RT clearance reuse]\n");
   }
+  #pragma omp parallel for schedule(static) if(n>vp_par_min())
   for(int i=0;i<n;i++){ w->cap[i]=1;w->oldW[i]=s[i].W;s[i].fraction=s[i].W;s[i].fraction_valid=1; }
   if(!vp_geometry(w,s,w->oldW)){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4] clearance geometry\n");a->failure=4;return 0;}
   w->clearance_certified=1;
+  /* v225: when every cell passes the checks of the loop below (the normal case; tested first, in parallel, with the same
+   * expressions) the loop has no early return and its cells are independent: it is run in parallel. Otherwise the serial
+   * loop runs as before (same diagnostics, same state at the return). */
+  if(n>vp_par_min()){
+   double*tp=malloc(2*(size_t)n*sizeof(double));int tbad=!tp;
+   if(tp){
+    #pragma omp parallel for schedule(static) reduction(|:tbad)
+    for(int i=0;i<n;i++){
+     const double V=w->mesh.geometry[i].V;
+     if(!(V>0 && isfinite(V))){tbad=1;continue;}
+     double P,Kc;
+     if(w->extensive_energy){
+      if(!(s[i].U>0 && isfinite(s[i].U))){tbad=1;continue;}
+      P=(w->c.gamma-1)*s[i].U/V;Kc=P*pow(V/s[i].m,w->c.gamma);tp[2*i+1]=Kc;
+     }else{P=s[i].K*pow(s[i].m/V,w->c.gamma);Kc=s[i].K;tp[2*i+1]=P*V/(w->c.gamma-1);}
+     if(!(P>0 && isfinite(P) && Kc>0 && isfinite(Kc)))tbad=1;
+     tp[2*i]=P;
+    }
+    if(!tbad){
+     #pragma omp parallel for schedule(static)
+     for(int i=0;i<n;i++){
+      if(w->extensive_energy)s[i].K=tp[2*i+1];else s[i].U=tp[2*i+1];
+      s[i].W=w->oldW[i];s[i].V=w->mesh.geometry[i].V;s[i].P=w->P[i]=tp[2*i];
+     }
+     free(tp);return 1;
+    }
+    free(tp);
+   }}
   for(int i=0;i<n;i++){
    const double V=w->mesh.geometry[i].V;
    if(!(V>0 && isfinite(V))){if(getenv("GFS_VAR_FAIL4_DIAG"))fprintf(stderr,"[FAIL4] V cell %d of %d V=%g x %g %g\n",i,n,V,s[i].x[0],s[i].x[1]);a->failure=4;return 0;}
@@ -721,6 +775,12 @@ static int measure_trial_impl(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
 }
 int gfs_var_pressure_evaluate_trial(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
  GfsVarPressureRate*r,GfsVarPressureAudit*out,double trial_dt){
+ /* v224 (2026-12-06): the work arrays of an evaluation (some tens of arrays of n or of the number of faces) are taken and
+  * returned at every evaluation. With the defaults of the C library each of them is a fresh mapping: its pages are
+  * faulted in again, and the unmapping interrupts every thread of the process. The memory is now kept in the heap of
+  * the process (no mapping per array, no trimming). No effect on the results. GFS_VAR_MALLOC_HEAP=0: the defaults. */
+ {static int mh=-1;if(mh<0){const char*e=getenv("GFS_VAR_MALLOC_HEAP");mh=!(e&&!strcmp(e,"0"));
+   if(mh){mallopt(M_MMAP_MAX,0);mallopt(M_TRIM_THRESHOLD,INT_MAX);mallopt(M_TOP_PAD,256<<20);}}}
     const double started=omp_get_wtime();
     const int base=(w->blend_base!=NULL);
     const double h=w->face_horizon;

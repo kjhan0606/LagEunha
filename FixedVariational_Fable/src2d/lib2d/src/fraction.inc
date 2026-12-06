@@ -14,14 +14,16 @@ static int vp_bound_coupled(void){static int v=-1;if(v<0){const char*e=getenv("G
 static double *vp_coupled_om2=NULL;static int vp_coupled_n=0;
 /* GFS_VAR_COUPLED_DIAG probe (2026-12-03, DIAGNOSTIC): the pair of largest lever of the worst cell */
 static int vp_probe_k=-1,vp_probe_o=-1;static double vp_probe_A,vp_probe_L,vp_probe_phi,vp_probe_l[2];
+/* GFS_VAR_CQ_PAR_MIN (default 1024): the smallest n for which the lists of coupled_frequency are built in parallel */
+static int vp_cq_min(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_CQ_PAR_MIN");v=e?atoi(e):1024;if(v<0)v=0;}return v;}
 static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureState *s,const SharedGraph *g){
     const int n=g->n,nf=g->nf;
     if(vp_coupled_n<n){free(vp_coupled_om2);vp_coupled_om2=malloc((size_t)n*sizeof(double));vp_coupled_n=vp_coupled_om2?n:0;if(!vp_coupled_om2)return 0;}
-    int *start=calloc((size_t)n+2,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int));
-    double *K=malloc((size_t)(nf+1)*sizeof(double)),*L=malloc((size_t)(nf+1)*sizeof(double)),*R=calloc((size_t)n,sizeof(double));
+    int *start=vp_calloc((size_t)n+2,sizeof(int)),*inc=malloc((size_t)(2*nf+1)*sizeof(int));
+    double *K=malloc((size_t)(nf+1)*sizeof(double)),*L=malloc((size_t)(nf+1)*sizeof(double)),*R=vp_calloc((size_t)n,sizeof(double));
     if(!start||!inc||!K||!L||!R){free(start);free(inc);free(K);free(L);free(R);return 0;}
     /* 2026-12-02: in parallel; the lists are sorted by edge index afterwards (= the serial fill order) */
-    #pragma omp parallel for schedule(static) if(nf>2048)
+    #pragma omp parallel for schedule(static) if(nf>vp_par_min())
     for(int e=0;e<nf;e++){
         const SharedEdge ed=g->edge[e];const GfsFvNativeFace*f=ed.f;const double d=f->distance;
         K[e]=f->area*(ed.left_z+ed.right_z)/(4*d*d);
@@ -33,7 +35,7 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
         start[ed.j+2]++;
     }
     for(int i=0;i<n;i++)start[i+2]+=start[i+1];
-    #pragma omp parallel for schedule(static) if(nf>2048)
+    #pragma omp parallel for schedule(static) if(nf>vp_par_min())
     for(int e=0;e<nf;e++){int p;
         #pragma omp atomic capture
         p=start[g->edge[e].i+1]++;
@@ -41,10 +43,10 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
         #pragma omp atomic capture
         p=start[g->edge[e].j+1]++;
         inc[p]=e;}
-    #pragma omp parallel for schedule(dynamic,256) if(n>2048)
+    #pragma omp parallel for schedule(dynamic,256) if(n>vp_par_min())
     for(int k=0;k<n;k++){int*l=inc+start[k];const int m=start[k+1]-start[k];
         for(int x=1;x<m;x++){const int v=l[x];int y=x-1;while(y>=0&&l[y]>v){l[y+1]=l[y];y--;}l[y+1]=v;}}
-    #pragma omp parallel for schedule(static) if(n>2048)
+    #pragma omp parallel for schedule(static) if(n>vp_par_min())
     for(int i=0;i<n;i++)vp_coupled_om2[i]=0;
     const double gamma=w->c.gamma;
     /* Signed coefficient of each t_g in the residual volume rate of cell k (one-sweep closure,
@@ -63,7 +65,7 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
         static long *cq_off=NULL,cq_cap=0;static int *cq_cnt=NULL,*cq_ts=NULL,*cq_b=NULL,*cq_l=NULL,cq_n=0;static double *cq_v=NULL;
         if(cq_n<n){free(cq_off);free(cq_cnt);free(cq_ts);cq_off=malloc((size_t)(n+1)*sizeof(long));cq_cnt=malloc((size_t)n*sizeof(int));cq_ts=malloc((size_t)(n+2)*sizeof(int));
             cq_n=cq_off&&cq_cnt&&cq_ts?n:0;if(!cq_n){free(start);free(inc);free(K);free(L);free(R);return 0;}}
-        #pragma omp parallel for schedule(static) if(n>1024)
+        #pragma omp parallel for schedule(static) if(n>vp_cq_min())
         for(int k=0;k<n;k++){int need=1;
             for(int a=start[k];a<start[k+1];a++){const SharedEdge ed=g->edge[inc[a]];const int o=ed.i==k?ed.j:ed.i;need+=1+start[o+1]-start[o];}
             cq_cnt[k]=need;}
@@ -73,7 +75,7 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
         if(cq_cap<tot){free(cq_b);free(cq_l);free(cq_v);const long cap=tot+tot/4+1024;
             cq_b=malloc((size_t)cap*sizeof(int));cq_l=malloc((size_t)cap*sizeof(int));cq_v=malloc((size_t)cap*sizeof(double));
             cq_cap=cq_b&&cq_l&&cq_v?cap:0;if(!cq_cap){free(start);free(inc);free(K);free(L);free(R);return 0;}}
-        #pragma omp parallel for schedule(dynamic,256) if(n>1024)
+        #pragma omp parallel for schedule(dynamic,256) if(n>vp_cq_min())
         for(int k=0;k<n;k++){
             int cnt=0;int*const bl=cq_b+cq_off[k];double*const bc=cq_v+cq_off[k];
             const double Gk=gamma*s[k].P/s[k].V;double Rk=0,hk=0,self[2]={0,0};
@@ -109,19 +111,19 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
             for(int q=0;q<cnt;q++)bc[q]=Gk*bc[q]*Rk/sqrt(s[bl[q]].m);
             cq_cnt[k]=cnt;
         }
-        #pragma omp parallel for schedule(static) if(n>1024)
+        #pragma omp parallel for schedule(static) if(n>vp_cq_min())
         for(int i=0;i<n+2;i++)cq_ts[i]=0;
-        #pragma omp parallel for schedule(static) if(n>1024)
+        #pragma omp parallel for schedule(static) if(n>vp_cq_min())
         for(int k=0;k<n;k++)for(int q=0;q<cq_cnt[k];q++){
             #pragma omp atomic
             cq_ts[cq_b[cq_off[k]+q]+2]++;}
         for(int i=0;i<n;i++)cq_ts[i+2]+=cq_ts[i+1];
-        #pragma omp parallel for schedule(static) if(n>1024)
+        #pragma omp parallel for schedule(static) if(n>vp_cq_min())
         for(int k=0;k<n;k++)for(int q=0;q<cq_cnt[k];q++){int p;
             #pragma omp atomic capture
             p=cq_ts[cq_b[cq_off[k]+q]+1]++;
             cq_l[p]=(int)(cq_off[k]+q);}
-        #pragma omp parallel for schedule(dynamic,256) if(n>1024)
+        #pragma omp parallel for schedule(dynamic,256) if(n>vp_cq_min())
         for(int i=0;i<n;i++){int*l=cq_l+cq_ts[i];const int m=cq_ts[i+1]-cq_ts[i];double sum=0;
             for(int x=1;x<m;x++){const int v=l[x];int y=x-1;while(y>=0&&l[y]>v){l[y+1]=l[y];y--;}l[y+1]=v;}
             for(int x=0;x<m;x++)sum+=cq_v[l[x]];
@@ -159,7 +161,7 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
 {
     const int n=w->c.n;
     SharedGraph graph={0};int ok=0,solves=0;
-    double *deposition=calloc(n,sizeof(double));if(!deposition)return 0;
+    double *deposition=vp_calloc(n,sizeof(double));if(!deposition)return 0;
     GfsVarPressureAudit audit={0};
     double started=omp_get_wtime();
     if(!pressure_network(w,s,c,&graph,&audit,deposition,&solves))goto done;
@@ -188,16 +190,18 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
         c[i].cov_work+=.5*q*(g0-ni);c[j].cov_work+=.5*q*(g0-nj);
     }
     long double heat=0;
+    static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
+    #pragma omp parallel for schedule(static) if(n>vp_par_min())
     for(int i=0;i<n;i++){
         r[i].fraction_rate=r[i].Wdot=w->kd[i]=graph.rate[i];
         /* GFS_VAR_CONTACT_NO_PAIR_FORCE=1: DIAGNOSTIC ONLY (energy no longer closes): the ownership
          * contact still limits the weight rates but exerts no force on the generators. */
-        {static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
-         if(!nopair)for(int d=0;d<2;d++)r[i].force[d]+=c[i].contact_force[d];
+        {if(!nopair)for(int d=0;d<2;d++)r[i].force[d]+=c[i].contact_force[d];
          else for(int d=0;d<2;d++)deposition[i]+=c[i].contact_force[d]*s[i].v[d]; /* the unperformed work is booked as (signed) heat so the power audit closes */}
         if(pair_ledger)for(int d=0;d<2;d++)pair_ledger[i][8+d]+=c[i].contact_force[d];
-        r[i].heat+=deposition[i];heat+=deposition[i];
+        r[i].heat+=deposition[i];
     }
+    for(int i=0;i<n;i++)heat+=deposition[i];      /* the sum in the serial order */
     *heat_total=heat; ok=1;
 done:
     free(deposition);shared_free(&graph);

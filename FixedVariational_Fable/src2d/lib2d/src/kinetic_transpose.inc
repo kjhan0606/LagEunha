@@ -139,13 +139,21 @@ static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,Gf
   }
  }
  /* the velocity fit of a cell next to a sample: the work on the sample, in the serial order of (cell, face, d) */
- if(vp_has_ext)for(int i=0;i<n;i++){
-  const GfsFvGeometry*geom=w->mesh.geometry+i;
-  for(int k=0;k<geom->faces;k++){
-   const GfsFvNativeFace*f=geom->face+k;const int j=f->j;if(j<w->c.n)continue;
-   const long sl=vp_fo[i]+k;
-   for(int d=0;d<2;d++){const double b=bq[2*sl+d];vp_weight_external+=b*w->sites[j].v[d];}
+ if(vp_has_ext){
+  unsigned char*hx=malloc((size_t)n+1);      /* v223: the scan for such cells in parallel */
+  if(hx){
+   #pragma omp parallel for schedule(static)
+   for(int i=0;i<n;i++){const GfsFvGeometry*geom=w->mesh.geometry+i;unsigned char h=0;for(int k=0;k<geom->faces;k++)if(geom->face[k].j>=w->c.n)h=1;hx[i]=h;}}
+  for(int i=0;i<n;i++){
+   if(hx&&!hx[i])continue;
+   const GfsFvGeometry*geom=w->mesh.geometry+i;
+   for(int k=0;k<geom->faces;k++){
+    const GfsFvNativeFace*f=geom->face+k;const int j=f->j;if(j<w->c.n)continue;
+    const long sl=vp_fo[i]+k;
+    for(int d=0;d<2;d++){const double b=bq[2*sl+d];vp_weight_external+=b*w->sites[j].v[d];}
+   }
   }
+  free(hx);
  }
  free(ek);free(bq);
 }

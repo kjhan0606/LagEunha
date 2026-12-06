@@ -120,7 +120,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  /* 2026-12-02: the cell loops run in parallel; every sum that crosses cells is accumulated afterwards in the
   * serial order (same bits as the serial loops of v161). */
  int bad=0;
- #pragma omp parallel for schedule(static) reduction(|:bad) if(n>2048)
+ #pragma omp parallel for schedule(static) reduction(|:bad) if(n>vp_par_min())
  for(int i=0;i<n;i++){
   double*b=mem+21*i;mass[i]=s[i].m;b[0]=s[i].v[0];b[1]=s[i].v[1];b[2]=s[i].P*s[i].V/s[i].m;b[3]=w->dye[i];
   if(!isfinite(b[3])||b[3]<-256*DBL_EPSILON||b[3]>1+256*DBL_EPSILON){bad=1;continue;}
@@ -141,7 +141,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   b[4]=xx;b[5]=xy;b[6]=yy;
  }
  if(bad)goto done;
- #pragma omp parallel for schedule(static) if(n>2048)
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
  for(int i=0;i<n;i++){
   GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;
   if(reg&&open[i])continue;
@@ -159,7 +159,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   if(!foff||!koff||!rev||!sc){free(foff);free(koff);free(rev);free(sc);goto done;}
   foff[0]=0;for(int i=0;i<n;i++)foff[i+1]=foff[i]+w->mesh.geometry[i].faces;
   int nopen=0;
-  #pragma omp parallel for schedule(static) reduction(+:nopen) if(n>2048)
+  #pragma omp parallel for schedule(static) reduction(+:nopen) if(n>vp_par_min())
   for(int i=0;i<n;i++){
    GfsFvGeometry*g=w->mesh.geometry+i;int kept=0;
    for(int k=0;k<g->faces;k++){
@@ -174,7 +174,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
   koff[0]=0;for(int i=0;i<n;i++)koff[i+1]+=koff[i];
   nf=koff[n];
   if(nf>ne){free(foff);free(koff);free(rev);free(sc);goto done;}
-  #pragma omp parallel for schedule(static) reduction(|:bad) if(n>2048)
+  #pragma omp parallel for schedule(static) reduction(|:bad) if(n>vp_par_min())
   for(int i=0;i<n;i++){
    GfsFvGeometry*g=w->mesh.geometry+i;double*b=mem+21*i;int q0=koff[i];
    for(int k=0;k<g->faces;k++){
@@ -231,7 +231,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  if(2*nf!=ne+one_sided)goto done;
  double missing_relative=0;
  {int badc=-1;
-  #pragma omp parallel for schedule(static) reduction(max:missing_relative,badc) if(n>2048)
+  #pragma omp parallel for schedule(static) reduction(max:missing_relative,badc) if(n>vp_par_min())
   for(int i=0;i<n;i++){
    if(reg&&open[i])continue;
    double*cell=mem+21*i;missing_relative=fmax(missing_relative,cell[20]/cell[17]);
@@ -242,7 +242,7 @@ static int vp_re_scalar(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,
  if(one_sided&&getenv("VP_RE_PAIR_DIAGNOSTIC"))fprintf(stderr,"[VAR_RE_SHARED_FACE] one_sided=%d relative=%.17g native_budget=%.17g\n",one_sided,missing_relative,4096*DBL_EPSILON);
  const char*backend=getenv("GFS_MATERIAL_DIFFUSION_BACKEND");
  if(backend&&!strcmp(backend,"c")){int fbad=0;
-  #pragma omp parallel for schedule(static) reduction(|:fbad) if(nf>2048)
+  #pragma omp parallel for schedule(static) reduction(|:fbad) if(nf>vp_par_min())
   for(int k=0;k<nf;k++)if(!gfs_material_diff_face(faces+k,flux+k))fbad=1;
   if(fbad)goto done;}
  else if(!gfs_material_diff_cuda(nf,faces,flux))goto done;
