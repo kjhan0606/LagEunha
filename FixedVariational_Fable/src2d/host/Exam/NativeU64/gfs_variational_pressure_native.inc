@@ -274,6 +274,11 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    * their neighbours give them beyond the pair operator is the slow part (whole - patch), held over the macro step. */
   ron=rreq>=1;pair=ron&&pp&&!strcmp(pp,"1");if(pair){rreq=0;guard=0;}}
  int sel=0,seljump=0;double selcost=1;
+ /* v230: patches across ranks (gfs_variational_pressure_dist.inc, design B) */
+ const int distB=gfs_vp_dist_sim&&gfs_vp_dist_pb_on()&&ron&&!pair&&!skip;
+ const int dRr=rreq+2,dpm=3,dptick=3+guard;      /* psi: seeds > dRr, evaluated cells >= dpm, ticked cells >= dptick */
+ GfsVpDistPatch DP;memset(&DP,0,sizeof(DP));int*dpsi=NULL;
+ if(distB){dpsi=malloc((size_t)(gfs_vp_db.n+gfs_vp_db.npad+1)*sizeof(int));if(!dpsi||gfs_vp_db.n!=n)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);}
  /* The slow part is evaluated when the whole-mesh operator has physics that the patch operator has not: physical
   * viscosity / conduction / dye (scalar) or gravity in the kicks. Otherwise whole - patch is only the truncation of
   * the patch at its guard rings, which the guard rings make negligible, and the two extra patch evaluations are not
@@ -320,13 +325,16 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    const int have_sig=sig&&gfs_var_cell_signal(w,sig);
    #define GFS_VP_SEED(J,OUT) do{const double Hj=ldexp(H,-(J));for(int i=0;i<n;i++){int v=lev[i]>(J)?lev[i]-(J):0;\
      if(v>0&&!pair&&have_sig&&sig[i]>0){const double rr=c->cfl*Hj/(sig[i]*shrink);const int q=1+(rr<64?(int)rr:64);if(q>v)v=q;}(OUT)[i]=v;}\
-     if(!pair)gfs_var_level_limit(w,(OUT));}while(0)
+     if(!pair&&!distB)gfs_var_level_limit(w,(OUT));\
+     if(distB){gfs_vp_dist_psi(&gfs_vp_db,MPI_COMM(gfs_vp_dist_sim),(OUT),dRr,dpsi);for(int i=0;i<n;i++)(OUT)[i]=dpsi[i]>dRr?dpsi[i]-dRr:0;}}while(0)
    if(lv&&dq&&sd)for(int j=0;j<Lmax;j++){
     long ns=0;GFS_VP_SEED(j,lv);
     for(int i=0;i<n;i++){sd[i]=lv[i]>0;ns+=sd[i];}
     if(gfs_vp_dist_sim){long g=ns;MPI_Allreduce(MPI_IN_PLACE,&g,1,MPI_LONG,MPI_SUM,MPI_COMM(gfs_vp_dist_sim));if(!g)continue;}
     else if(!ns)continue;
-    const long nt=gfs_vp_region_count(w,n,sd,rreq,dq,dq+n,skip);
+    long nt=0;
+    if(distB){for(int i=0;i<n;i++)nt+=dpsi[i]>=dpm;}      /* the evaluated cells of this rank; the patch may cross the ranks */
+    else nt=gfs_vp_region_count(w,n,sd,rreq,dq,dq+n,skip);
     double ntd=(double)nt,nd=(double)n;
     if(gfs_vp_dist_sim){      /* distributed runner, stage 4.1: a patch must stay inside every rank (no halo cell in it) */
      double v[3]={nt<0?1.:0.,nt<0?0.:(double)nt,(double)n};MPI_Allreduce(MPI_IN_PLACE,v,3,MPI_DOUBLE,MPI_SUM,MPI_COMM(gfs_vp_dist_sim));
@@ -362,11 +370,25 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  if(cyl_work)*cyl_work=.5*hf*cyl_power0;
  if(ok&&sel&&Lmax>0){
   unsigned char*seed=calloc((size_t)n,1);long ns=0;
+  if(distB&&!seed)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);      /* the build below is collective */
   if(seed){for(int i=0;i<n;i++)if(lev[i]>0){seed[i]=1;ns++;}
-   if(ns>0&&gfs_vp_region_build(&R,w,c,n,b,seed,rreq,gfs_vp_dist_sim?gfs_vp_db.h:sqrt(c->L[0]*c->L[1]/n))){      /* distributed: spacing of the whole mesh */
+   int dbuilt=0;
+   if(distB){      /* every rank builds its region of the patch (or a stand-in), then the exchange plan; all or none */
+    gfs_vp_dist_psi(&gfs_vp_db,MPI_COMM(gfs_vp_dist_sim),lev,dRr,dpsi);
+    dbuilt=gfs_vp_dist_and(gfs_vp_dist_patch_build(&R,&DP,&gfs_vp_db,c,dpsi,dpm,dRr,gfs_vp_dist_pb_depth()));
+    if(dbuilt&&gfs_vp_dist_patch_plan(&DP.plan,MPI_COMM(gfs_vp_dist_sim),&R,&gfs_vp_db)!=0)dbuilt=0;
+    {static long used=0,refused=0;if(dbuilt)used++;else refused++;
+     int why=dbuilt?0:gfs_vp_region_why;if(!dbuilt)MPI_Allreduce(MPI_IN_PLACE,&why,1,MPI_INT,MPI_MAX,MPI_COMM(gfs_vp_dist_sim));
+     if(((used+refused)%20==1||(!dbuilt&&refused<=5))&&MYID(gfs_vp_dist_sim)==0)fprintf(stderr,"[DIST] macro steps with a patch across the ranks %ld, refused (region of a rank not built: whole-mesh ticks) %ld; last reason %d (41-44: the halo of a block is not deep enough)\n",used,refused,why);}
+   }
+   if(distB?dbuilt:(ns>0&&gfs_vp_region_build(&R,w,c,n,b,seed,rreq,gfs_vp_dist_sim?gfs_vp_db.h:sqrt(c->L[0]*c->L[1]/n)))){      /* distributed: spacing of the whole mesh */
     held=malloc((size_t)n);
+    if(distB&&!held)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);
     /* every inner cell of the patch runs at the finest step: the patch is evaluated at every tick anyway, and steps
      * of different length inside it would sample the stiff pair forces with different quadratures (momentum) */
+    if(held&&distB){patch=1;      /* the same classes from psi of the own cells (rings from the seeds = dRr + 1 - psi) */
+     for(int i=0;i<n;i++){held[i]=1;lev[i]=0;if(dpsi[i]>=dptick){held[i]=0;lev[i]=Lmax;nfresh++;}else if(dpsi[i]>=1)held[i]=2;}}
+    else
     if(held){patch=1;for(int i=0;i<n;i++){held[i]=1;lev[i]=0;}for(int q=0;q<R.nr;q++)if(R.depth[q]<=rreq-guard){held[R.cell[q]]=0;lev[R.cell[q]]=Lmax;nfresh++;}
      /* held[i] = 2: a held cell of the patch (guard rings and samples), the recipients of the remainders (as in 1D and 3D) */
      for(int q=0;q<R.nt;q++)if(held[R.cell[q]])held[R.cell[q]]=2;}
@@ -377,11 +399,12 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
      * slow[i] = force x, force y, thermal rate, mechanical work rate, weight rate (whole - patch). */
     if(patch){
      slow=calloc((size_t)n,sizeof(*slow));
+     if(distB&&!slow)MPI_Abort(MPI_COMM(gfs_vp_dist_sim),99);
      const int cs=gfs_vp_carry_on&&gfs_vp_carry_n==n&&gfs_vp_carry_state&&gfs_vp_carry_state_n==n;
      if(slow&&slow_on)memcpy(out,cs?gfs_vp_carry_state:b,(size_t)n*sizeof(*out));
      if(slow&&!slow_on){      /* same physics in both operators: the slow part is not evaluated (zero) */
-     }else if(slow&&(gfs_var_diffusion_horizon(gfs_vp_dh_macro),gfs_vp_region_evaluate(&R,c,out,hf))){
-      for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
+     }else if(slow&&(gfs_var_diffusion_horizon(gfs_vp_dh_macro),distB?gfs_vp_dist_patch_evaluate(&R,&DP,c,out,hf,0):gfs_vp_region_evaluate(&R,c,out,hf))){
+      for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(i>=n||held[i])continue;
        const GfsVarPressureState*st=out+i;const GfsVarPressureRate*rp=R.r+q;
        const double fh[2]={r0[i].force[0]-(has_gravity?grav0[i][0]:0),r0[i].force[1]-(has_gravity?grav0[i][1]:0)};      /* hydrodynamic force of the whole mesh */
        double ew=-b[i].P*r0[i].Vdot+(b[i].U/b[i].K)*r0[i].Kdot,fw=fh[0]*b[i].v[0]+fh[1]*b[i].v[1];
@@ -394,7 +417,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
        if(sdc++%5==0){
         double fm=0,em=0,wm=0;for(int i=0;i<n;i++){fm=fmax(fm,hypot(r0[i].force[0],r0[i].force[1]));em=fmax(em,fabs(-b[i].P*r0[i].Vdot+(b[i].U/b[i].K)*r0[i].Kdot));wm=fmax(wm,fabs(r0[i].Wdot));}
         for(int dq=0;dq<=rreq-guard;dq++){double df=0,de=0,dw=0,sf=0,se=0,sfa=0,sea=0;int cnt=0,arg=-1;
-         for(int q=0;q<R.nr;q++)if(R.depth[q]==dq&&!held[R.cell[q]]){const int i=R.cell[q];cnt++;
+         for(int q=0;q<R.nr;q++)if(R.depth[q]==dq&&R.cell[q]<n&&!held[R.cell[q]]){const int i=R.cell[q];cnt++;
           const double ff=hypot(slow[i][5],slow[i][6]);if(ff>df){df=ff;arg=i;}de=fmax(de,fabs(slow[i][2]));dw=fmax(dw,fabs(slow[i][4]));
           sf+=ff;se+=fabs(slow[i][2]);sfa+=hypot(r0[i].force[0],r0[i].force[1]);sea+=fabs(-b[i].P*r0[i].Vdot+(b[i].U/b[i].K)*r0[i].Kdot);}
          fprintf(stderr,"[SLOW_DIAG] t=%.6g ring %d cells %d: max |dF|/Fmax %.3e, sum|dF|/sum|F| %.3e; max |de|/emax %.3e, sum|de|/sum|e| %.3e; max |dWdot|/Wdotmax %.3e (largest dF at cell %d, rho %.3g)\n",
@@ -405,7 +428,8 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    }
    if(!patch)gfs_vp_region_free(&R);
   }
-  if(gfs_vp_dist_sim){      /* distributed runner: patches only if every rank built its own or has no seed */
+  if(distB&&!patch){gfs_vp_dist_patch_free(&DP);for(int i=0;i<n;i++)lev[i]=0;}      /* refused or failed on every rank alike */
+  if(gfs_vp_dist_sim&&!distB){      /* distributed runner: patches only if every rank built its own or has no seed */
    int st[2]={ns==0||patch,patch},g[2];MPI_Allreduce(st,g,1,MPI_INT,MPI_MIN,MPI_COMM(gfs_vp_dist_sim));MPI_Allreduce(st+1,g+1,1,MPI_INT,MPI_MAX,MPI_COMM(gfs_vp_dist_sim));
    {static long used=0,across=0;if(g[0]&&g[1])used++;else if(g[1])across++;
     if((used+across)%20==1&&g[1]){int rk=0;MPI_Comm_rank(MPI_COMM(gfs_vp_dist_sim),&rk);if(rk==0)fprintf(stderr,"[DIST] macro steps with patches inside the ranks %ld, with a patch across ranks (whole-mesh ticks) %ld\n",used,across);}}
@@ -514,7 +538,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    for(int d=0;d<2;d++){
     const double dq=xn[d]-cur[i].x[d];double q=xn[d];
     if(fabs(dq)>=.5*c->L[d]){ok=0;bad=i;why=1;}
-    if(c->bc[d]==0){const double fl=floor(q/c->L[d]);if(fl!=0){q-=c->L[d]*fl;if(patch)gfs_vp_region_wrapped(&R,c,i,d,-c->L[d]*fl);}}
+    if(c->bc[d]==0){const double fl=floor(q/c->L[d]);if(fl!=0){q-=c->L[d]*fl;if(patch&&!distB)gfs_vp_region_wrapped(&R,c,i,d,-c->L[d]*fl);      /* design B: the slots follow the block's images */}}
     else if(c->bc[d]==1&&!(q>0&&q<c->L[d])){
      /* reflecting wall: the generator bounces (normal velocity reversed at the wall, held normal accelerations
       * mirrored). With uniform gravity in the drift the instant of contact is solved, so kinetic + potential
@@ -572,15 +596,17 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   const int sub=patch&&k<N;
   gfs_var_diffusion_horizon(sub?hf:2*H);      /* patch tick: the tick; whole mesh: the ceiling of the next macro step */      /* patch tick: fresh rates for the inner cells of the patch only */
   if(sub){
+   if(distB){if(!gfs_vp_dist_patch_evaluate(&R,&DP,c,cur,hf,gfs_vp_dist_inject(0))){ok=0;why=100+R.audit.failure;continue;}}
+   else
    if(R.nr>0&&(gfs_vp_dist_inject(0)||!gfs_vp_region_evaluate(&R,c,cur,hf))){ok=0;why=100+R.audit.failure;if(gfs_vp_dist_sim)continue;break;}
-   for(int q=0;q<R.nr;q++)if(!held[R.cell[q]])rk[R.cell[q]]=R.r[q];
+   for(int q=0;q<R.nr;q++)if(R.cell[q]<n&&!held[R.cell[q]])rk[R.cell[q]]=R.r[q];
    if(getenv("GFS_VAR_BLOCK_TICK_DIAG")){      /* DIAGNOSTIC: whole-mesh rates at the same predicted state, against the patch rates of the ticked cells */
     GfsVarPressureState*tc=malloc((size_t)n*sizeof(*tc));GfsVarPressureRate*tr=malloc((size_t)n*sizeof(*tr));GfsVarPressureAudit ta;
     if(tc&&tr){memcpy(tc,cur,(size_t)n*sizeof(*tc));
      if(gfs_var_pressure_evaluate(w,tc,tr,&ta)){
       double fm=0,df=0,dw=0,wm=0,dvol=0;int arg=-1,dep=-1;
       for(int i=0;i<n;i++){fm=fmax(fm,hypot(tr[i].force[0],tr[i].force[1]));wm=fmax(wm,fabs(tr[i].Wdot));}
-      for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
+      for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(i>=n||held[i])continue;
        const double ff=hypot(tr[i].force[0]-R.r[q].force[0],tr[i].force[1]-R.r[q].force[1]);if(ff>df){df=ff;arg=i;dep=R.depth[q];}
        dw=fmax(dw,fabs(tr[i].Wdot-R.r[q].Wdot));dvol=fmax(dvol,fabs(tc[i].V-cur[i].V)/tc[i].V);}
       fprintf(stderr,"[TICK_DIAG] tick %d of %d: max |dF|/Fmax %.3e (cell %d, ring %d, x %.4f %.4f, rho %.3g), max |dWdot|/Wdotmax %.3e, max |dV|/V %.3e\n",
@@ -609,7 +635,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   /* bounds measured at the tick (report only: steps are not changed inside a macro step) */
   if(sub){
    double*pb=R.nr>0?malloc((size_t)R.nr*sizeof(double)):NULL;
-   if(pb&&gfs_var_cell_bounds(R.w,pb))for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(!held[i])bound[i]=pb[q];}
+   if(pb&&gfs_var_cell_bounds(R.w,pb))for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(i<n&&!held[i])bound[i]=pb[q];}
    free(pb);
   }else if(gfs_var_cell_bounds(w,bound))for(int i=0;i<n;i++)if(!(skip&&skip[i]))bound[i]=fmin(bound[i],bg[i]);
   if(k==N){      /* state of the closing evaluation: start of the slow part of the next patch step */
@@ -618,9 +644,9 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   }
   if(patch&&slow_on&&k==N&&R.nr>0){      /* closing value of the slow part: whole - patch at the closing state */
    memcpy(out,cur,(size_t)n*sizeof(*out));
-   if(!(gfs_var_diffusion_horizon(2*H),!gfs_vp_dist_inject(0)&&gfs_vp_region_evaluate(&R,c,out,hf))){ok=0;why=100+R.audit.failure;if(gfs_vp_dist_sim)continue;break;}
+   if(!(gfs_var_diffusion_horizon(2*H),distB?gfs_vp_dist_patch_evaluate(&R,&DP,c,out,hf,gfs_vp_dist_inject(0)):(!gfs_vp_dist_inject(0)&&gfs_vp_region_evaluate(&R,c,out,hf)))){ok=0;why=100+R.audit.failure;if(gfs_vp_dist_sim)continue;break;}
    gfs_var_cell_bounds_set(w,bound);
-   for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(held[i])continue;
+   for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(i>=n||held[i])continue;
     const GfsVarPressureState*st=out+i;const GfsVarPressureRate*rp=R.r+q;
     const double fh[2]={rk[i].force[0]-(has_gravity?gk[i][0]:0),rk[i].force[1]-(has_gravity?gk[i][1]:0)};
     for(int d=0;d<2;d++){slow[i][d]=(dg?fh[d]:rk[i].force[d])-rp->force[d];slow[i][5+d]=fh[d]-rp->force[d];}
@@ -674,7 +700,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   /* momentum: every whole evaluation has zero total force, so the momentum change of the macro step is the
    * difference between the fine and the one-step quadrature of the traction between the inner patch and the held
    * cells; the guard rings take the missing impulse (uniform velocity change, its kinetic energy from their heat) */
-  long double dp[2]={dpin[0],dpin[1]};for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(!held[i])for(int d=0;d<2;d++)dp[d]+=(long double)b[i].m*(vh[i][d]-b[i].v[d]);}
+  long double dp[2]={dpin[0],dpin[1]};for(int q=0;q<R.nr;q++){const int i=R.cell[q];if(i<n&&!held[i])for(int d=0;d<2;d++)dp[d]+=(long double)b[i].m*(vh[i][d]-b[i].v[d]);}      /* i >= n: a cell of another rank (design B), summed by its owner */
   if(gfs_vp_dist_sim)MPI_Allreduce(MPI_IN_PLACE,dp,2,MPI_LONG_DOUBLE,MPI_SUM,MPI_COMM(gfs_vp_dist_sim));
   if(mg>0){const double dv[2]={(double)(-dp[0]/mg),(double)(-dp[1]/mg)};
    for(int i=0;i<n;i++){if(held[i]!=2)continue;
@@ -711,7 +737,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
  if(!ok&&bad>=0)fprintf(stderr,"[BLOCK_KDK_FAIL] cell %d at (%.6g,%.6g) U %.6g -> %.6g\n",bad,cur[bad].x[0],cur[bad].x[1],b[bad].U,cur[bad].U);
  if(ok)gfs_vp_dh_macro=2*H;
  gfs_var_diffusion_horizon(gfs_vp_dh_macro);
- gfs_vp_region_free(&R);free(held);free(slow);
+ gfs_vp_region_free(&R);free(held);free(slow);gfs_vp_dist_patch_free(&DP);free(dpsi);
  #undef HELD
  free(bound);free(Ust);free(eprev);free(hi);free(vh);free(ah);free(lev);free(bg);free(pend);free(gacc);free(Wp);free(wdp);free(Wst);free(wfresh);
  return ok;

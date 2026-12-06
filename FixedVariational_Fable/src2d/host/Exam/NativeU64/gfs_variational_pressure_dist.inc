@@ -319,12 +319,16 @@ typedef struct{
  int*fscnt,*fsdsp,*frcnt,*frdsp,*fsidx,*fridx,fnsend,fnrecv;GfsVarPressureState*fsbuf,*frbuf;
  double tb[4];long builds;
  int evals;      /* evaluations of this block (the first one creates the region workspace) */
+ /* v230, patches across ranks: block slot of every local entry; owner rank of every halo copy (-1: image of an own
+  * particle); own particles sorted by id; neighbours of the own cells of the last evaluation as local entries (CSR) */
+ int*eslot,*owner;GfsVpDistKey*okey;long*aoff;int*aent;
 }GfsVpDistBlock;
 static GfsVpDistBlock gfs_vp_db;
 static void gfs_vp_dist_block_free(GfsVpDistBlock*B){
  gfs_vp_region_free(&B->R);gfs_vp_halo_plan_free(&B->sweep);free(B->lid);free(B->xb);free(B->src);free(B->loc);
  free(B->fscnt);free(B->fsdsp);free(B->frcnt);free(B->frdsp);free(B->fsidx);free(B->fridx);free(B->fsbuf);free(B->frbuf);
  free(B->dye);free(B->dye_own);free(B->dsbuf);free(B->drbuf);free(B->drate);
+ free(B->eslot);free(B->owner);free(B->okey);free(B->aoff);free(B->aent);
  const long nb=B->builds;double tb[4];memcpy(tb,B->tb,sizeof(tb));memset(B,0,sizeof(*B));B->builds=nb;memcpy(B->tb,tb,sizeof(tb));
 }
 static double gfs_vp_dist_image(double x,double xb,double L){return x+L*round((xb-x)/L);}
@@ -418,6 +422,11 @@ static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int 
   {int*at=malloc((size_t)ranks*sizeof(int));if(!at)MPI_Abort(comm,99);memcpy(at,B->frdsp,(size_t)ranks*sizeof(int));
    for(int k=n;k<nl;k++){const int o=ow[k-n];if(o<0)continue;const int t=at[o]++;B->fridx[t]=k;ids[t]=B->lid[k];}free(at);}
   B->fnrecv=m;
+  B->owner=malloc((size_t)nl*sizeof(int));B->eslot=malloc((size_t)nl*sizeof(int));B->okey=malloc((size_t)(n>0?n:1)*sizeof(*B->okey));
+  if(!B->owner||!B->eslot||!B->okey)MPI_Abort(comm,99);
+  for(int k=0;k<nl;k++){B->owner[k]=k<n?rank:(ow[k-n]>=0?ow[k-n]:-1);B->eslot[k]=-1;}
+  for(int q=0;q<B->R.nt;q++)B->eslot[B->R.cell[q]]=q;
+  for(int i=0;i<n;i++)B->okey[i]=(GfsVpDistKey){B->lid[i],i};qsort(B->okey,n,sizeof(*B->okey),gfs_vp_dist_key_order);
   MPI_Alltoall(B->frcnt,1,MPI_INT,B->fscnt,1,MPI_INT,comm);
   for(int r=1;r<ranks;r++)B->fsdsp[r]=B->fsdsp[r-1]+B->fscnt[r-1];
   B->fnsend=B->fsdsp[ranks-1]+B->fscnt[ranks-1];
@@ -511,7 +520,11 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
    for(int e=0;e<k;e++){int j=fj[e];
     if(j>=0&&j>=R->nr)j=(R->alias[j]>=0&&R->alias[j]<n)?R->alias[j]:n;else if(j>=n)j=n;
     jj[off[q]+e]=j;rr[off[q]+e][0]=fr[e][0];rr[off[q]+e][1]=fr[e][1];}}
-  imp=imp&&gfs_var_adjacency_import(w,off,jj,(const double(*)[2])rr);free(off);free(jj);free(rr);}
+  imp=imp&&gfs_var_adjacency_import(w,off,jj,(const double(*)[2])rr);
+  /* v230: the same lists with the local entry of every neighbour (an image copy counts as its material slot) */
+  for(int q=0;q<n;q++){const int k=gfs_var_neighbors(R->w,q,64,fj,fr);
+   for(int e=0;e<k;e++){int j=fj[e];if(j>=R->nr&&R->alias[j]>=0)j=R->alias[j];jj[off[q]+e]=j>=0?R->cell[j]:-1;}}
+  free(B->aoff);free(B->aent);B->aoff=off;B->aent=jj;free(rr);}
  double v2[2]={R->audit.dt,gfs_var_slow_bound()};MPI_Allreduce(MPI_IN_PLACE,v2,2,MPI_DOUBLE,MPI_MIN,comm);
  gfs_var_slow_bound_set(v2[1]);
  a->dt=v2[0];a->energy=(double)gfs_vp_dist_sum(en);a->failure=0;
@@ -531,4 +544,201 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  free(skip);free(ownm);free(bd);free(sg);
  if(!all)MPI_Abort(comm,99);
  return 1;
+}
+/* PATCHES OF THE LOCAL TICKS ACROSS RANKS (v230, 2026-12-06; the user's decision "B": every rank ticks its own cells
+ * of the patch, and what lies across a rank boundary comes at every tick by the exchange of the whole evaluation).
+ * Until now a patch that contained a halo cell of any rank was refused and the step fell back to the smallest bound
+ * of the mesh (twice as many macro steps with four ranks and more in the KH test).
+ *
+ * 1. WHICH CELLS. One integer per cell, psi = max over the cells i that need finer ticks of (v_i + R - rings(i, cell)),
+ *    R = K + 2 (K = GFS_VAR_BLOCK_REGION): seeds (the level field of one rank after its ring limit) psi > R, cells
+ *    evaluated with the patch psi >= 3, its two rings of samples psi = 2, 1. A rank computes psi of its own cells
+ *    from the neighbours of the last whole evaluation; the values of the halo copies come from their owners, and the
+ *    two steps are repeated until no rank changes a value (gfs_vp_dist_psi). The cell sets are those of one rank.
+ * 2. THE REGION OF A RANK: its own patch cells, the patch cells of the other ranks within GFS_VAR_DIST_PATCH_DEPTH (3)
+ *    rings of them as material slots that follow their owners (states fetched, closure iterates exchanged, as the halo
+ *    of the block), then two rings of samples. A rank without patch cells evaluates two of its own cells so that it
+ *    takes part in the same exchanges; nothing is used from them. If a rank cannot build its region (the halo of its
+ *    block is not deep enough) no rank uses a patch in this step.
+ * 3. A TICK: every rank fetches the predicted states of its halo copies and evaluates its region; the sums of the
+ *    closure run over the own patch cells of all ranks, with the exterior share of their outer faces (library v230).
+ *    Depth 3 is the smallest that reproduces the run of one rank to round-off (KH 256x512, 4 ranks: velocities to
+ *    1e-13 with 3, 4e-5 with 2); 3 + 2 rings fit the material halo of 7 spacings, 4 + 2 often do not.
+ * GFS_VAR_DIST_PATCH=0: patches inside the ranks only, as before. */
+static int gfs_vp_dist_pb_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST_PATCH");v=!(e&&!strcmp(e,"0"));}return v;}
+static int gfs_vp_dist_pb_depth(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST_PATCH_DEPTH");v=e?atoi(e):3;if(v<1)v=1;}return v;}
+typedef struct{GfsVpHaloPlan plan;unsigned char*ownm,*skipm;int dummy;long evals;double seconds;}GfsVpDistPatch;
+static void gfs_vp_dist_patch_free(GfsVpDistPatch*Q){gfs_vp_halo_plan_free(&Q->plan);free(Q->ownm);free(Q->skipm);memset(Q,0,sizeof(*Q));}
+/* one int per local entry: own values, copies of own particles, the other copies from their owners */
+static void gfs_vp_dist_fetch_int(const GfsVpDistBlock*B,MPI_Comm comm,const int*own,int*ent){
+ int ranks=1;MPI_Comm_size(comm,&ranks);const int ns=(int)sizeof(GfsVarPressureState),n=B->n,nl=B->n+B->npad;
+ int*sc=malloc((size_t)ranks*4*sizeof(int)),*sb=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(int)),*rb=malloc((size_t)(B->fnrecv>0?B->fnrecv:1)*sizeof(int));
+ if(!sc||!sb||!rb)MPI_Abort(comm,99);
+ for(int r=0;r<ranks;r++){sc[r]=B->fscnt[r]/ns;sc[ranks+r]=B->fsdsp[r]/ns;sc[2*ranks+r]=B->frcnt[r]/ns;sc[3*ranks+r]=B->frdsp[r]/ns;}
+ for(int k=0;k<B->fnsend;k++)sb[k]=own[B->fsidx[k]];
+ MPI_Alltoallv(sb,sc,sc+ranks,MPI_INT,rb,sc+2*ranks,sc+3*ranks,MPI_INT,comm);
+ for(int e=0;e<n;e++)ent[e]=own[e];
+ for(int e=n;e<nl;e++)ent[e]=B->src[e]>=0?own[B->src[e]]:0;
+ for(int t=0;t<B->fnrecv;t++)ent[B->fridx[t]]=rb[t];
+ free(sc);free(sb);free(rb);
+}
+/* psi of every local entry from the levels v0 of the own cells (> 0: the cell needs finer ticks). Collective. */
+static void gfs_vp_dist_psi(const GfsVpDistBlock*B,MPI_Comm comm,const int*v0,int Rr,int*psi){
+ const int n=B->n;
+ int*own=malloc((size_t)(n>0?n:1)*sizeof(int)),*ord=malloc((size_t)(n>0?n:1)*sizeof(int)),*rq=malloc((size_t)(n>0?n:1)*sizeof(int));
+ if(!own||!ord||!rq||!B->aoff||!B->aent)MPI_Abort(comm,99);
+ for(int i=0;i<n;i++)own[i]=v0[i]>0?v0[i]+Rr:0;
+ for(int round=0;round<1000;round++){
+  gfs_vp_dist_fetch_int(B,comm,own,psi);
+  int vmax=0;
+  for(int i=0;i<n;i++){int v=psi[i];      /* what the halo neighbours bring */
+   for(long a=B->aoff[i];a<B->aoff[i+1];a++){const int e=B->aent[a];if(e>=n&&psi[e]-1>v)v=psi[e]-1;}
+   psi[i]=v;if(v>vmax)vmax=v;}
+  /* among the own cells: from the largest value down, every cell lifts its own neighbours to its value - 1 */
+  int*cnt=calloc((size_t)vmax+2,sizeof(int));if(!cnt)MPI_Abort(comm,99);
+  for(int i=0;i<n;i++)if(psi[i]>=2)cnt[psi[i]]++;
+  {int at=0;for(int v=vmax;v>=2;v--){const int c=cnt[v];cnt[v]=at;at+=c;}
+   for(int i=0;i<n;i++)if(psi[i]>=2)ord[cnt[psi[i]]++]=i;
+   const int no=at;int io=0,qh=0,qt=0;
+   for(int v=vmax;v>=2;v--){
+    for(;;){int i=-1;
+     if(qh<qt&&psi[rq[qh]]==v)i=rq[qh++];
+     else if(io<no&&psi[ord[io]]>=v){i=ord[io++];if(psi[i]!=v)continue;}      /* a cell lifted since the sort: it comes from the queue */
+     else break;
+     for(long a=B->aoff[i];a<B->aoff[i+1];a++){const int e=B->aent[a];if(e>=0&&e<n&&psi[e]<v-1){psi[e]=v-1;rq[qt++]=e;}}
+    }
+   }}
+  free(cnt);
+  int changed=0;for(int i=0;i<n;i++)if(psi[i]!=own[i]){own[i]=psi[i];changed=1;}
+  MPI_Allreduce(MPI_IN_PLACE,&changed,1,MPI_INT,MPI_MAX,comm);
+  if(!changed)break;
+ }
+ free(own);free(ord);free(rq);
+}
+static int gfs_vp_dist_canon(const GfsVpDistBlock*B,int j){const GfsVpRegion*R=&B->R;if(j>=R->nr&&R->alias[j]>=0)j=R->alias[j];return R->cell[j];}
+/* the region of this rank for the patch given by psi (pm = smallest psi of an evaluated cell); slots address local entries */
+static int gfs_vp_dist_patch_build(GfsVpRegion*R,GfsVpDistPatch*Q,const GfsVpDistBlock*B,const GfsVarPressureConfig*c,const int*psi_in,int pm,int Rr,int Kc){
+ const int n=B->n,nl=B->n+B->npad;const GfsVpRegion*BR=&B->R;const GfsVarPressureState*x=B->loc;
+ memset(R,0,sizeof(*R));R->h=B->h;memset(Q,0,sizeof(*Q));
+ int*lv=NULL,lcap=0,*first=NULL,*next=NULL,*dps=NULL;const int*psi=psi_in;int ok=0;
+ R->slot=malloc((size_t)nl*sizeof(int));first=malloc((size_t)nl*sizeof(int));
+ if(!R->slot||!first){gfs_vp_region_why=40;goto out;}
+ for(int e=0;e<nl;e++){R->slot[e]=-1;first[e]=-1;}
+ long nown=0;for(int i=0;i<n;i++)if(psi[i]>=pm)nown++;
+ if(!nown){      /* no patch cell on this rank: one own cell with own neighbours only, and those neighbours */
+  dps=calloc((size_t)nl,sizeof(int));if(!dps){gfs_vp_region_why=40;goto out;}
+  int i0=-1;
+  for(int i=0;i<n&&i0<0;i++){int all=B->aoff[i+1]>B->aoff[i];for(long a=B->aoff[i];a<B->aoff[i+1]&&all;a++)all=B->aent[a]>=0&&B->aent[a]<n&&B->aent[a]!=i;if(all)i0=i;}
+  if(i0<0){gfs_vp_region_why=45;goto out;}
+  dps[i0]=pm;for(long a=B->aoff[i0];a<B->aoff[i0+1];a++)dps[B->aent[a]]=pm;
+  psi=dps;Kc=0;Q->dummy=1;
+ }
+ #define DP_LV(E,V) do{if((E)>=lcap){int nc=lcap?2*lcap:4096;while(nc<=(E))nc*=2;int*t=realloc(lv,(size_t)nc*sizeof(int));if(!t){gfs_vp_region_why=40;goto out;}lv=t;lcap=nc;}lv[E]=(V);}while(0)
+ #define DP_DEPTH(E) (psi[E]>Rr?0:Rr+1-psi[E])
+ for(int i=0;i<n;i++)if(psi[i]>=pm){const int q=gfs_vp_region_push(R,i,DP_DEPTH(i),-1,0,0);if(q<0){gfs_vp_region_why=40;goto out;}R->slot[i]=q;DP_LV(q,0);}
+ int fj[64];double fr[64][2];
+ /* evaluated cells: the own ones, then ring by ring the patch cells of the other ranks within Kc rings of them */
+ for(int q=0;q<R->nt;q++){
+  if(lv[q]>=Kc)continue;
+  const int i=R->cell[q],bs=B->eslot[i];if(bs<0||bs>=BR->nr){gfs_vp_region_why=41;goto out;}
+  const int nf=gfs_var_neighbors(BR->w,bs,64,fj,fr);if(nf<0||nf>64){gfs_vp_region_why=42;goto out;}
+  for(int k=0;k<nf;k++){
+   const int j=fj[k];if(j<0){gfs_vp_region_why=42;goto out;}
+   const int cj=gfs_vp_dist_canon(B,j);
+   if(psi[cj]<pm)continue;
+   if(j>=BR->nr&&BR->alias[j]<0){gfs_vp_region_why=43;goto out;}      /* a patch cell that this block holds only as a sample: the halo is not deep enough */
+   if(R->slot[cj]>=0)continue;
+   const double ox=x[i].x[0]+R->off[q][0]+fr[k][0]-x[cj].x[0],oy=x[i].x[1]+R->off[q][1]+fr[k][1]-x[cj].x[1];
+   const int e=gfs_vp_region_push(R,cj,DP_DEPTH(cj),-1,c->L[0]*round(ox/c->L[0]),c->L[1]*round(oy/c->L[1]));
+   if(e<0){gfs_vp_region_why=40;goto out;}
+   R->slot[cj]=e;DP_LV(e,lv[q]+1);
+  }
+ }
+ R->nr=R->nt;
+ /* samples: two rings around the evaluated cells; each (cell, image) once (as gfs_vp_region_build) */
+ for(int q=0;q<R->nt;q++){
+  const int lq=q<R->nr?0:lv[q];
+  if(q>=R->nr&&(R->alias[q]>=0||lq>=2))continue;
+  const int i=R->cell[q],bs=B->eslot[i];if(bs<0||bs>=BR->nr){gfs_vp_region_why=44;goto out;}      /* a sample of the first ring whose neighbours this block does not know */
+  const int nf=gfs_var_neighbors(BR->w,bs,64,fj,fr);if(nf<0||nf>64){gfs_vp_region_why=42;goto out;}
+  for(int k=0;k<nf;k++){
+   const int j=fj[k];if(j<0){gfs_vp_region_why=42;goto out;}
+   const int cj=gfs_vp_dist_canon(B,j);
+   double ox=x[i].x[0]+R->off[q][0]+fr[k][0]-x[cj].x[0],oy=x[i].x[1]+R->off[q][1]+fr[k][1]-x[cj].x[1];
+   ox=c->L[0]*round(ox/c->L[0]);oy=c->L[1]*round(oy/c->L[1]);
+   const int sj=R->slot[cj];
+   if(sj>=0&&fabs(R->off[sj][0]-ox)<.5*c->L[0]&&fabs(R->off[sj][1]-oy)<.5*c->L[1])continue;
+   int found=0;
+   for(int e=first[cj];e>=0&&!found;e=next[e])found=fabs(R->off[e][0]-ox)<.5*c->L[0]&&fabs(R->off[e][1]-oy)<.5*c->L[1];
+   if(found)continue;
+   const int e=gfs_vp_region_push(R,cj,DP_DEPTH(cj),sj>=0?sj:-1,ox,oy);if(e<0){gfs_vp_region_why=40;goto out;}
+   DP_LV(e,lq+1);
+   {int*t=realloc(next,(size_t)lcap*sizeof(int));if(!t){gfs_vp_region_why=40;goto out;}next=t;}
+   next[e]=first[cj];first[cj]=e;
+  }
+ }
+ #undef DP_LV
+ #undef DP_DEPTH
+ Q->ownm=malloc((size_t)R->nr);Q->skipm=malloc((size_t)R->nr);if(!Q->ownm||!Q->skipm){gfs_vp_region_why=40;goto out;}
+ for(int q=0;q<R->nr;q++){Q->ownm[q]=(unsigned char)(R->cell[q]<n&&!Q->dummy);Q->skipm[q]=(unsigned char)!Q->ownm[q];}
+ gfs_vp_region_re=0;
+ ok=gfs_vp_region_finish(R,c,B->h);
+out:
+ free(lv);free(first);free(next);free(dps);
+ return ok;
+}
+/* exchange plan of the regions: an evaluated cell of another rank takes the closure iterate from its owner's region.
+ * Collective; returns the number of requests no owner could resolve (summed over the ranks). */
+static long gfs_vp_dist_patch_plan(GfsVpHaloPlan*P,MPI_Comm comm,const GfsVpRegion*R,const GfsVpDistBlock*B){
+ memset(P,0,sizeof(*P));P->comm=comm;MPI_Comm_size(comm,&P->ranks);const int nr=P->ranks,n=B->n;
+ int nh=0;for(int q=0;q<R->nr;q++)if(R->cell[q]>=n)nh++;
+ int*sq=malloc((size_t)(nh>0?nh:1)*sizeof(int)),*ow=malloc((size_t)(nh>0?nh:1)*sizeof(int));long long*ids=malloc((size_t)(nh>0?nh:1)*sizeof(long long));
+ P->rcnt=calloc((size_t)nr,sizeof(int));P->rdsp=calloc((size_t)nr,sizeof(int));P->scnt=calloc((size_t)nr,sizeof(int));P->sdsp=calloc((size_t)nr,sizeof(int));
+ P->ridx=malloc((size_t)(nh>0?nh:1)*sizeof(int));
+ if(!sq||!ow||!ids||!P->rcnt||!P->rdsp||!P->scnt||!P->sdsp||!P->ridx)MPI_Abort(comm,99);
+ long bad=0;int m=0;
+ for(int q=0;q<R->nr;q++)if(R->cell[q]>=n){int o=B->owner[R->cell[q]];if(o<0||o>=nr){bad++;o=0;}sq[m]=q;ow[m]=o;m++;P->rcnt[o]++;}
+ for(int r=1;r<nr;r++)P->rdsp[r]=P->rdsp[r-1]+P->rcnt[r-1];
+ {int*at=malloc((size_t)nr*sizeof(int));if(!at)MPI_Abort(comm,99);memcpy(at,P->rdsp,(size_t)nr*sizeof(int));
+  for(int k=0;k<m;k++){const int t=at[ow[k]]++;P->ridx[t]=sq[k];ids[t]=B->lid[R->cell[sq[k]]];}free(at);}
+ P->nrecv=m;
+ MPI_Alltoall(P->rcnt,1,MPI_INT,P->scnt,1,MPI_INT,comm);
+ for(int r=1;r<nr;r++)P->sdsp[r]=P->sdsp[r-1]+P->scnt[r-1];
+ P->nsend=P->sdsp[nr-1]+P->scnt[nr-1];
+ long long*sid=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(long long));P->sidx=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(int));
+ P->sbuf=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(double));P->rbuf=malloc((size_t)(P->nrecv>0?P->nrecv:1)*sizeof(double));
+ if(!sid||!P->sidx||!P->sbuf||!P->rbuf)MPI_Abort(comm,99);
+ MPI_Alltoallv(ids,P->rcnt,P->rdsp,MPI_LONG_LONG,sid,P->scnt,P->sdsp,MPI_LONG_LONG,comm);
+ for(int k=0;k<P->nsend;k++){const GfsVpDistKey key={sid[k],0};const GfsVpDistKey*f=bsearch(&key,B->okey,n,sizeof(*B->okey),gfs_vp_dist_id_only);
+  const int s=f?R->slot[f->k]:-1;
+  if(s>=0&&s<R->nr)P->sidx[k]=s;else{P->sidx[k]=0;bad++;}}
+ free(sq);free(ow);free(ids);free(sid);
+ long tot=0;MPI_Allreduce(&bad,&tot,1,MPI_LONG,MPI_SUM,comm);
+ return tot;
+}
+/* one evaluation of the patch by all ranks for the states st of the own cells (cur or out of the runner). The states of
+ * the own evaluated cells are returned in st (as gfs_vp_region_evaluate does), the rates in R->r. Same on every rank. */
+static int gfs_vp_dist_patch_evaluate(GfsVpRegion*R,GfsVpDistPatch*Q,const GfsVarPressureConfig*c,GfsVarPressureState*st,double horizon,int inject){
+ SimParameters*s=gfs_vp_dist_sim;const MPI_Comm comm=MPI_COMM(s);GfsVpDistBlock*B=&gfs_vp_db;const int n=B->n,nl=B->n+B->npad;
+ int rank=0;MPI_Comm_rank(comm,&rank);
+ const double t0=MPI_Wtime();
+ for(int k=0;k<B->fnsend;k++)B->fsbuf[k]=st[B->fsidx[k]];
+ MPI_Alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
+ for(int k=0;k<nl;k++)if(B->src[k]>=0)B->loc[k]=st[B->src[k]];
+ for(int t=0;t<B->fnrecv;t++)B->loc[B->fridx[t]]=B->frbuf[t];
+ for(int k=0;k<nl;k++){GfsVarPressureState*q=B->loc+k;
+  for(int d=0;d<2;d++)q->x[d]=gfs_vp_dist_image(q->x[d],B->xb[k][d],c->L[d]);
+  if(!(q->P>0))q->P=(c->gamma-1)*q->U/q->V;}
+ gfs_var_bound_mask(Q->skipm);
+ gfs_var_halo_sync(gfs_vp_halo_sync_cb,&Q->plan);gfs_var_halo_reduce(gfs_vp_halo_sum_cb,Q->ownm);gfs_var_halo_abort(0);
+ int ok=inject?0:gfs_vp_region_evaluate(R,c,B->loc,horizon);
+ const int aborted=gfs_var_halo_aborted();
+ gfs_var_halo_sync(NULL,NULL);gfs_var_halo_reduce(NULL,NULL);gfs_var_bound_mask(gfs_vp_stage_skip);gfs_var_halo_abort(0);
+ if(ok)ok=!gfs_vp_halo_status(comm,0);
+ else if(!aborted)gfs_vp_halo_status(comm,1);
+ if(!ok&&(!aborted||inject))fprintf(stderr,"[DIST] rank %d: patch evaluation failed (failure %d%s, where %d); every rank repeats the step\n",rank,inject?-1:R->audit.failure,inject?", injected":"",gfs_vp_region_why);
+ if(ok)for(int q=0;q<R->nr;q++){const int e=R->cell[q];if(e>=n)continue;
+  const double x0=st[e].x[0],x1=st[e].x[1];st[e]=B->loc[e];st[e].x[0]=x0;st[e].x[1]=x1;}
+ Q->evals++;Q->seconds+=MPI_Wtime()-t0;
+ return ok;
 }

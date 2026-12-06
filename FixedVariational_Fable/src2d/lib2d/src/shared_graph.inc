@@ -123,10 +123,17 @@ void gfs_var_halo_reduce(void(*sum)(void*,long double*,int),const unsigned char*
 static int vp_halo_abort=0;
 void gfs_var_halo_abort(int v){vp_halo_abort=v;}
 int gfs_var_halo_aborted(void){return vp_halo_abort;}
-static void vp_closure_sums(int n,const double*load,const double*y,const double*heat,long double out[3]){
+/* v230 (2026-12-06, patches of the local ticks across ranks): a patch is an open region, its outer faces to the held
+ * cells carry a share of the slip heat (xheat of local_slip). With the exchange that share is summed over the exterior
+ * faces of the OWN cells of every rank (vp_xheat_own, set by the last local_slip) and added over the ranks as a fourth
+ * sum; the identity is then l.y = heat + exterior share, as for a patch on one rank. For the block of the whole
+ * periodic mesh the own cells have no exterior face and the fourth sum is zero (the formulas below reduce to the
+ * earlier ones, bit for bit). */
+static long double vp_xheat_own=0;
+static void vp_closure_sums(int n,const double*load,const double*y,const double*heat,long double out[4]){
  long double a=0,b=0,c=0;
  for(int i=0;i<n;i++){if(vp_halo_own&&!vp_halo_own[i])continue;a+=load[i]*y[i];b+=heat[i];c+=fabs(load[i]*y[i]);}
- out[0]=a;out[1]=b;out[2]=c;if(vp_halo_sum)vp_halo_sum(vp_halo_ctx,out,3);
+ out[0]=a;out[1]=b;out[2]=c;out[3]=vp_xheat_own;if(vp_halo_sum)vp_halo_sum(vp_halo_ctx,out,4);
 }
 static int vp_weight_local(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_WEIGHT_LOCAL");v=e?atoi(e):0;if(v<0)v=0;}return v;}
 static int vp_no_kinematic(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_NO_KINEMATIC");v=e&&!strcmp(e,"1");}return v;}
@@ -850,7 +857,7 @@ static int shared_slip_graph(const SharedGraph*g,SharedGraph*g2){
  *   load^T y = (1/2) sum_k h_k,  h_2j = sum_i diag_i x_j,i^2,  h_2j+1 = sum_f (K_f/2)(x_j,i + x_j,j)^2
  * (cell terms to their cell, face terms to the two cells by impedance, the exterior share to *xheat). */
 static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,double*res,double*x,double*y,double*heat,long double*xheat){
- const int n=g->n;long double xh=0;
+ const int n=g->n;long double xh=0,xo=0;
  for(int i=0;i<n;i++){y[i]=0;heat[i]=0;}
  for(int it=0;it<sweeps;it++){
   if(g->frow)shared_residual(g,load,y,res);
@@ -880,10 +887,10 @@ static void local_slip_serial(const SharedGraph*g,int sweeps,const double*load,d
   if(2*it+1<sweeps)for(int k=0;k<g->nx;k++){   /* exterior faces: x = 0 on the prescribed side */
    SharedEdge e=g->xedge[k];const double Z=e.left_z+e.right_z,d=e.f->distance,q=x[e.i];
    const double hf=.5*.5*e.f->area*Z/(4*d*d)*q*q;
-   heat[e.i]+=hf*e.left_z/Z;xh+=hf*e.right_z/Z;
+   heat[e.i]+=hf*e.left_z/Z;xh+=hf*e.right_z/Z;if(vp_halo_own&&vp_halo_own[e.i])xo+=hf*e.right_z/Z;
   }
  }
- *xheat=xh;
+ *xheat=xh;vp_xheat_own=xo;
 }
 /* 2026-12-02: local_slip with the heat sums gathered per cell in parallel. Every cell adds its terms in the order
  * of the serial loops (pair loop by cell, then the edge loop by edge index), so the heat is bitwise the serial one.
@@ -914,7 +921,7 @@ static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*r
  #pragma omp parallel for schedule(static)
  for(int t=0;t<n;t++){int*e=inc+ioff[t];const int m=ioff[t+1]-ioff[t];
   for(int a=1;a<m;a++){const int x=e[a];int b=a-1;while(b>=0&&e[b]>x){e[b+1]=e[b];b--;}e[b+1]=x;}}
- long double xh=0;
+ long double xh=0,xo=0;
  #pragma omp parallel for schedule(static)
  for(int i=0;i<n;i++){y[i]=0;heat[i]=0;}
  for(int it=0;it<sweeps;it++){
@@ -950,11 +957,11 @@ static void local_slip(const SharedGraph*g,int sweeps,const double*load,double*r
    for(int k=0;k<g->nx;k++){   /* exterior faces: x = 0 on the prescribed side */
     SharedEdge e=g->xedge[k];const double Z=e.left_z+e.right_z,d=e.f->distance,q=x[e.i];
     const double hf=.5*.5*e.f->area*Z/(4*d*d)*q*q;
-    heat[e.i]+=hf*e.left_z/Z;xh+=hf*e.right_z/Z;
+    heat[e.i]+=hf*e.left_z/Z;xh+=hf*e.right_z/Z;if(vp_halo_own&&vp_halo_own[e.i])xo+=hf*e.right_z/Z;
    }
   }
  }
- *xheat=xh;
+ *xheat=xh;vp_xheat_own=xo;
  free(ioff);free(inc);free(pos);free(hf);
 }
 /* GFS_VAR_OWNERSHIP_LOCAL=1 (2026-11-27): local form of the ownership constraint "the face between two
@@ -1118,9 +1125,9 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
    }
   }
   vp_weight_external+=xheat;g->xheat=xheat;
-  if(vp_halo_sync){long double v[3];vp_closure_sums(n,g->load,y,heat,v);if(vp_halo_abort)return 0;      /* distributed blocks (see vp_closure_sums) */
-   long double ly=v[0],hs=v[1]-cheat,sc=v[2];
-   if(vp_heat_exact()&&hs+cheat>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=(ly+cheat)/(hs+cheat);for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
+  if(vp_halo_sync){long double v[4];vp_closure_sums(n,g->load,y,heat,v);if(vp_halo_abort)return 0;      /* distributed blocks (see vp_closure_sums) */
+   const long double xo=v[3];long double ly=v[0],hs=v[1]+xo-cheat,sc=v[2];
+   if(vp_heat_exact()&&hs-xo+cheat>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=(ly-xo+cheat)/(hs-xo+cheat);for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
    if(fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)&&!vp_volume_graph()){fprintf(stderr,"[weight local] heat identity defect %Lg of %Lg (all ranks)\n",ly-hs,sc);return 0;}}
   else{long double ly=0,hs=xheat-cheat,sc=0;
    for(int i=0;i<n;i++){ly+=g->load[i]*y[i];hs+=heat[i];sc+=fabs(g->load[i]*y[i]);}
@@ -1286,9 +1293,9 @@ static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,Fa
             local_slip(&g2,sweeps,g2.load,res,x,y,heat,&xheat);
             if(vp_halo_abort){shared_free(&g2);return 0;}
             vp_weight_external+=xheat;
-            if(vp_halo_sync){long double v[3];vp_closure_sums(n,g2.load,y,heat,v);ly=v[0];hs=v[1];sc=v[2];xheat=0;      /* distributed blocks */
+            if(vp_halo_sync){long double v[4];vp_closure_sums(n,g2.load,y,heat,v);ly=v[0];hs=v[1];sc=v[2];xheat=v[3];      /* distributed blocks: the exterior share of the own cells of all ranks */
              if(vp_halo_abort){shared_free(&g2);return 0;}
-             if(vp_heat_exact()&&hs>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=ly/hs;for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);
+             if(vp_heat_exact()&&hs>0&&fabsl(ly-hs-xheat)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=(ly-xheat)/hs;for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);
               vp_closure_sums(n,g2.load,y,heat,v);hs=v[1];if(vp_halo_abort){shared_free(&g2);return 0;}}}
             else{
             for(int i=0;i<n;i++){ly+=g2.load[i]*y[i];hs+=heat[i];sc+=fabs(g2.load[i]*y[i]);}
