@@ -36,6 +36,10 @@ static int v3_pair_signal_on(void){static int v=-1;if(v<0){const char*e=getenv("
  * the pair viscosity of the same face; v3_last_delta = delta of the last v3_viscosity call (thread). */
 static int v3_weight_pair_impedance(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_WEIGHT_PAIR_IMPEDANCE");v=e&&!strcmp(e,"1");}return v;}
 static int v3_ownership_local(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_OWNERSHIP_LOCAL");v=e&&!strcmp(e,"1");}return v;}
+/* GFS_VAR_OWNERSHIP_BOUND=k (cd75a, 2026-12-07; default 0 = off; same law as 2D shared_graph.inc v233 and 1D p39,
+ * Docs/OWNERSHIP_METRIC_SPLIT_2026-12-06.md): |W_i - W_j| <= k d^2 for neighbours, in the closure with the metric split;
+ * the multipliers are found at the slip stage (gfs_variational3d_evolve.inc). GFS_VAR_OWNERSHIP_LOCAL=1 excludes it. */
+static double v3_own_bound(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_OWNERSHIP_BOUND");v=e?atof(e):0;if(!(v>0)||v3_ownership_local())v=0;}return v;}
 static int v3_ownership_barrier(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_OWNERSHIP_BARRIER");v=e&&!strcmp(e,"1");}return v;}
 static _Thread_local double v3_last_delta=0;
 static double *v3_facedelta=NULL;

@@ -387,12 +387,69 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
         double *ys=g2.sol+n;long double ly=0,hs=0,sc=0;
         shared_pairs(&g2);
         local_slip3(&g2,sweeps,graph.load,g2.sol,g2.rhs,ys,g2.local_heat);
+        double *oh=NULL;const double kb=v3_own_bound();
+        if(kb>0){      /* ownership bound: multipliers with the final rates kin + B_S l' (see gfs_variational3d.inc) */
+            int *na=calloc((size_t)n,sizeof(int)),any=0,kept=0;double *nu=calloc((size_t)graph.nf+1,sizeof(double)),*lp=malloc((size_t)n*sizeof(double));
+            if(!na||!nu||!lp){free(na);free(nu);free(lp);shared_free(&g2);free(yK);free(heat);goto done;}
+            const int nfr=v3_nfree?v3_nfree:n;      /* held cells of a patch keep their rates: no multiplier on their edges */
+            #define OB3_RES(k,sg) ((sg)*((graph.kin[graph.edge[k].i]+ys[graph.edge[k].i])-(graph.kin[graph.edge[k].j]+ys[graph.edge[k].j]))-kb*graph.gdot[k])
+            #define OB3_APPLY() do{for(int i=0;i<n;i++)lp[i]=graph.load[i];\
+              for(int k=0;k<graph.nf;k++)if(graph.lam[k]!=0){lp[graph.edge[k].i]-=graph.lam[k];lp[graph.edge[k].j]+=graph.lam[k];}\
+              local_slip3(&g2,sweeps,lp,g2.sol,g2.rhs,ys,g2.local_heat);}while(0)
+            for(int k=0;k<graph.nf;k++){
+                graph.lam[k]=0;if(!(fabs(graph.sr[k])>=kb)||graph.edge[k].i>=nfr||graph.edge[k].j>=nfr)continue;
+                const double sg=graph.sr[k]>0?1:-1;
+                if(OB3_RES(k,sg)>0){nu[k]=sg;na[graph.edge[k].i]++;na[graph.edge[k].j]++;any++;}
+            }
+            if(any){
+                for(int pass=0;pass<3;pass++){
+                    for(int k=0;k<graph.nf;k++){
+                        if(nu[k]==0)continue;
+                        const SharedEdge e=g2.edge[k];const double sg=nu[k],d=e.f->distance,K=e.f->area*(e.left_z+e.right_z)/(4*d*d);
+                        const double l=fabs(graph.lam[k])+OB3_RES(k,sg)*K/(na[e.i]>na[e.j]?na[e.i]:na[e.j]);
+                        graph.lam[k]=l>0?sg*l:0;
+                    }
+                    OB3_APPLY();
+                }
+                for(int round=0;round<8;round++){      /* over-corrected edges, edge by edge */
+                    int bad=0;
+                    for(int k=0;k<graph.nf;k++){
+                        if(graph.lam[k]==0)continue;
+                        if(OB3_RES(k,graph.lam[k]>0?1.:-1.)<0){graph.lam[k]=round<2?.5*graph.lam[k]:0;bad++;}
+                    }
+                    if(!bad)break;
+                    if(round==7)for(int k=0;k<graph.nf;k++)graph.lam[k]=0;
+                    OB3_APPLY();
+                }
+                oh=calloc((size_t)n,sizeof(double));
+                int neg=!oh;
+                for(int k=0;k<graph.nf&&!neg;k++){
+                    if(graph.lam[k]==0)continue;
+                    const SharedEdge e=g2.edge[k];const double Z=e.left_z+e.right_z,left=OB3_RES(k,graph.lam[k]>0?1.:-1.),hc=fabs(graph.lam[k])*left;
+                    if(left<0){neg=1;break;}
+                    oh[e.i]+=hc*e.left_z/Z;oh[e.j]+=hc*e.right_z/Z;kept++;
+                }
+                if(neg){fprintf(stderr,"[var3d] ownership bound: over-corrected edge left after the fixes\n");free(na);free(nu);free(lp);free(oh);shared_free(&g2);free(yK);free(heat);goto done;}
+                /* the K sweeps for the final load: y_K = B_K l' of the reaction below */
+                {double *yk2=malloc((size_t)n*sizeof(double));
+                 if(!yk2){free(na);free(nu);free(lp);free(oh);shared_free(&g2);free(yK);free(heat);goto done;}
+                 for(int i=0;i<n;i++)graph.load[i]=lp[i];
+                 v3_tail[1]=b->ty;local_slip3(&graph,sweeps,graph.load,graph.sol,graph.rhs,yk2,graph.local_heat);v3_tail[1]=b->tys;
+                 for(int i=0;i<n;i++)graph.rate[i]=graph.kin[i]+yk2[i];
+                 free(yk2);}
+            }
+            #undef OB3_RES
+            #undef OB3_APPLY
+            {static long calls=0;if(calls++%500==0)fprintf(stderr,"[var3d] ownership bound k=%g: %d edges at the bound with a violating rate, %d multipliers kept\n",kb,any,kept);}
+            free(na);free(nu);free(lp);
+        }
         for(int i=0;i<n;i++){ly+=graph.load[i]*ys[i];hs+=g2.local_heat[i];sc+=fabs(graph.load[i]*ys[i]);}
         {static int he=-1;if(he<0){const char*e=getenv("GFS_VAR_HEAT_EXACT");he=e&&!strcmp(e,"1");}   /* same law as 2D */
          if(he&&!b->ncell&&hs>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){const long double f=ly/hs;long double h2=0;
           for(int i=0;i<n;i++){g2.local_heat[i]=(double)(g2.local_heat[i]*f);h2+=g2.local_heat[i];}hs=h2;}}
         if(!b->ncell&&fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)){fprintf(stderr,"[var3d] metric split: heat identity defect %Lg of %Lg\n",ly-hs,sc);shared_free(&g2);free(yK);free(heat);goto done;}
-        for(int i=0;i<n;i++){yK[i]=graph.rate[i]-graph.kin[i];graph.rate[i]=graph.kin[i]+ys[i];heat[i]+=g2.local_heat[i];}
+        for(int i=0;i<n;i++){yK[i]=graph.rate[i]-graph.kin[i];graph.rate[i]=graph.kin[i]+ys[i];heat[i]+=g2.local_heat[i];if(oh)heat[i]+=oh[i];}
+        free(oh);
         if(b->ys_last)for(int i=0;i<n;i++)b->ys_last[i]=ys[i];
         shared_free(&g2);
     }else if(v3_weight_local())for(int i=0;i<n;i++)heat[i]+=graph.local_heat[i];
@@ -449,7 +506,7 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
      * edge held at the limit are pushed apart with 2 lambda r */
     if(v3_weight_local())for(int k=0;k<graph.nf;k++){
         if(graph.lam[k]==0)continue;
-        const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const double l=fabs(graph.lam[k]);
+        const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;const double l=(v3_own_bound()>0?v3_own_bound():1)*fabs(graph.lam[k]);      /* ownership bound: -/+ 2 k lambda r */
         for(int a=0;a<3;a++){r[e.i].force[a]-=2*l*f->r[a];r[e.j].force[a]+=vp_sign(f->mirror,a)*2*l*f->r[a];}
     }
     double residual=0,row_scale=0,gap=0;
