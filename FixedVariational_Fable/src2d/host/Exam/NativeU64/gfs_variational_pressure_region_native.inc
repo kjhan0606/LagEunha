@@ -216,6 +216,11 @@ static int gfs_vp_region_build(GfsVpRegion*R,const GfsVarPressureWorkspace*wg,co
  return gfs_vp_region_finish(R,c,h);
 }
 /* evaluate the patch for the global state cur (positions wrapped in the box); rates of the material slots in R->r */
+/* GFS_VAR_GEN_DRIFT=1 (TEST 2026-12-07): generator velocity correction G_i (x_i - c_i) of the last evaluation of each cell */
+extern int gfs_var_generator_drift(const GfsVarPressureWorkspace*,int,double(*)[2]);
+static double (*gfs_vp_gd)[2]=NULL;static int gfs_vp_gd_n=0;
+static int gfs_vp_gd_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_GEN_DRIFT"),*q=getenv("GFS_VAR_SITE_NORM");v=(e&&!strcmp(e,"1"))||(q&&!strcmp(q,"1"));}return v;}
+static void gfs_vp_gd_size(int n){if(n>gfs_vp_gd_n){gfs_vp_gd=realloc(gfs_vp_gd,(size_t)n*sizeof(*gfs_vp_gd));if(!gfs_vp_gd){gfs_vp_gd_n=0;return;}for(int i=gfs_vp_gd_n;i<n;i++)gfs_vp_gd[i][0]=gfs_vp_gd[i][1]=0;gfs_vp_gd_n=n;}}
 static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,GfsVarPressureState*cur,double horizon){
  for(int q=0;q<R->nt;q++){
   const int i=R->cell[q];GfsVarPressureState t=cur[i];
@@ -234,6 +239,8 @@ static int gfs_vp_region_evaluate(GfsVpRegion*R,const GfsVarPressureConfig*c,Gfs
   const int okd=gfs_var_pressure_set_dye(R->w,dd);free(dd);if(!okd){gfs_vp_region_why=22;return 0;}}
  const int ok=gfs_var_pressure_evaluate(R->w,R->s,R->r,&R->audit);
  if(ok)for(int q=0;q<R->nr;q++){const int i=R->cell[q];const double x0=cur[i].x[0],x1=cur[i].x[1];cur[i]=R->s[q];cur[i].x[0]=x0;cur[i].x[1]=x1;}
+ if(ok&&gfs_vp_gd_on()){double(*t)[2]=malloc((size_t)(R->nr+1)*sizeof(*t));
+  if(t){const int m=gfs_var_generator_drift(R->w,R->nr,t);for(int q=0;q<R->nr&&q<m;q++){const int i=R->cell[q];if(i>=0&&i<gfs_vp_gd_n){gfs_vp_gd[i][0]=t[q][0];gfs_vp_gd[i][1]=t[q][1];}}free(t);}}
  (void)c;
  return ok;
 }

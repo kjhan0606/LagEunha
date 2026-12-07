@@ -238,10 +238,32 @@ static int cyl_material_merge(SimParameters*s,double t){
  if(!head||!next||!gnext||!tail||!dead)cyl_material_fail(s,"merge allocation");
  for(int c=0;c<nx*ny;c++)head[c]=-1;
  #define CYL_BIN(v,m) ((v)<0?0:(v)>=(m)?(m)-1:(v))
- for(int i=0;i<n;i++){const int bx=CYL_BIN((int)(p[i].x/h),nx),by=CYL_BIN((int)(p[i].y/h),ny);next[i]=head[by*nx+bx];head[by*nx+bx]=i;gnext[i]=-1;tail[i]=i;}
- int merged=0,have=0;
+ const double tm0=omp_get_wtime();
+ /* v246 (2026-12-07, user: no serial new code): the bin of every generator and the test "has a neighbour inside the
+  * merging distance" run in parallel (read-only on the bins); the serial part is the list insertion (one store per
+  * generator) and the group loop over the flagged generators only (a handful per step). Same result as the serial
+  * search: a generator without a close neighbour can only gain one through a merger, and the merging generator
+  * repeats its own search from its new position until none is left. */
+ int*bin=malloc((size_t)n*sizeof(int));char*flag=calloc((size_t)n,1);if(!bin||!flag)cyl_material_fail(s,"merge allocation");
+ #pragma omp parallel for schedule(static)
+ for(int i=0;i<n;i++){bin[i]=CYL_BIN((int)(p[i].y/h),ny)*nx+CYL_BIN((int)(p[i].x/h),nx);gnext[i]=-1;tail[i]=i;}
+ for(int i=0;i<n;i++){next[i]=head[bin[i]];head[bin[i]]=i;}
+ long nflag=0;
+ #pragma omp parallel for schedule(static) reduction(+:nflag)
  for(int i=0;i<n;i++){
-  if(dead[i]==1)continue;
+  const int bx=bin[i]%nx,by=bin[i]/nx;int hit=0;
+  for(int cy=by>0?by-1:0;cy<=by+1&&cy<ny&&!hit;cy++)for(int cx=bx>0?bx-1:0;cx<=bx+1&&cx<nx&&!hit;cx++)
+   for(int j=head[cy*nx+cx];j>=0;j=next[j]){
+    if(j==i)continue;
+    const double dx=p[j].x-p[i].x,dy=p[j].y-p[i].y,d2=dx*dx+dy*dy,V=fmin(p[i].weight_thermal.V,p[j].weight_thermal.V);
+    if(d2<f*f*V){hit=1;break;}
+   }
+  flag[i]=(char)hit;nflag+=hit;
+ }
+ free(bin);
+ int merged=0,have=0;
+ for(int i=0;i<n&&nflag;i++){
+  if(!flag[i]||dead[i]==1)continue;
   for(;;){      /* a whole group of close generators becomes one */
   const int bx=CYL_BIN((int)(p[i].x/h),nx),by=CYL_BIN((int)(p[i].y/h),ny);int best=-1;double bd=0;
   for(int cy=by>0?by-1:0;cy<=by+1&&cy<ny;cy++)for(int cx=bx>0?bx-1:0;cx<=bx+1&&cx<nx;cx++)
@@ -288,6 +310,8 @@ static int cyl_material_merge(SimParameters*s,double t){
   int k=0;for(int i=0;i<n;i++){if(dead[i]==1)continue;if(k!=i)p[k]=p[i];k++;}
   VORO_NP(s)=VORO_TNP(s)=k;cyl_material_sites_clear();
   static long total=0;total+=merged;fprintf(stderr,"[CYLINDER_MERGE] t=%.9g merged %d generators into %d (total %ld), cells %d -> %d, largest rms face displacement %.3e h (weight alone: %.3e h; position kept in %d groups)\n",t,merged,groups,total,n,k,worst3/h,worst/h,kept);}
+ free(flag);
+ {static double tsum=0;static long calls=0;tsum+=omp_get_wtime()-tm0;if(++calls==50||calls%2000==0)fprintf(stderr,"[CYLINDER_MERGE] search + merging: %.3e s per step (mean of %ld steps, %d threads)\n",tsum/calls,calls,omp_get_max_threads());}
  free(head);free(next);free(gnext);free(tail);free(dead);return merged;
 }
 static int cyl_material_checksum(const char*path,uint64_t*out){

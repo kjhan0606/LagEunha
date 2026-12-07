@@ -156,6 +156,55 @@ static int coupled_frequency(GfsVarPressureWorkspace *w,const GfsVarPressureStat
     free(start);free(inc);free(K);free(L);free(R);
     return 1;
 }
+/* GFS_VAR_SITE_NORM=1 (2026-12-07, user: "implement up to the least-norm correction"; default off; section 7 of
+ * Docs/GENERATOR_VELOCITY_CLOSURE_2026-12-07.md). The generator (site) of a cell moves with s = v + delta, where delta is
+ * the correction that makes the centroid follow the cell velocity for the kinematic rates of this evaluation:
+ *   e = (C - 1) v + D a_kin ,   delta = -J e   (J = ms Jacobi sweeps of C delta = -e with the 2x2 blocks C_ii; e = 0 and
+ *   delta = 0 where the weights already do it: 1D-like meshes), weights follow the sites: da = B_K tau(delta), tau = the
+ *   kinematic load of the site motion (faces keep following the fluid).
+ * Closed bookkeeping (cell pressures): extra volume rate dV = Q delta + H da enters Vdot (thermal work -P dV), and the
+ * momentum gets F = -[(C - 1)^T + T^T B_K D^T] J^T y,  y = f~ + d(p~.tau)/d delta,  f~ = Q^T P, p~ = B_K H^T P, so that
+ * sum F.v = sum P dV for any state. The runner drifts the generators with v + delta (gfs_var_generator_drift). */
+static int vp_site_norm(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_SITE_NORM");v=e&&!strcmp(e,"1");}return v;}
+static void sn_C(const GfsVarPressureWorkspace*w,int n,const double(*in)[2],double(*out)[2]){
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;double acc[2]={0,0};
+  if(g->V>0)for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j<0)continue;
+   double dj[2]={0,0};if(j<n)for(int d=0;d<2;d++)dj[d]=vp_sign(f->mirror,d)*in[j][d];
+   for(int m=0;m<f->count;m++){const GfsFvPoint*P=g->point+f->point+m;const double*x=P->x;
+    const double gen=P->weight*((x[0]*in[i][0]+x[1]*in[i][1])+((f->r[0]-x[0])*dj[0]+(f->r[1]-x[1])*dj[1]))/f->distance;
+    acc[0]+=(x[0]-g->centroid[0])*gen;acc[1]+=(x[1]-g->centroid[1])*gen;}}
+  out[i][0]=g->V>0?acc[0]/g->V:0;out[i][1]=g->V>0?acc[1]/g->V:0;}
+}
+static void sn_CT(const GfsVarPressureWorkspace*w,int n,const double(*q)[2],double(*out)[2],double*fn){
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;double own[2]={0,0};
+  for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;const int j=f->j;const long sl=vp_fo[i]+k;fn[2*sl]=fn[2*sl+1]=0;
+   if(j<0||!(g->V>0))continue;double ai[2]={0,0},aj[2]={0,0};
+   for(int m=0;m<f->count;m++){const GfsFvPoint*P=g->point+f->point+m;const double*x=P->x;
+    const double ph=P->weight*(q[i][0]*(x[0]-g->centroid[0])+q[i][1]*(x[1]-g->centroid[1]))/f->distance;
+    ai[0]+=ph*x[0];ai[1]+=ph*x[1];aj[0]+=ph*(f->r[0]-x[0]);aj[1]+=ph*(f->r[1]-x[1]);}
+   own[0]+=ai[0]/g->V;own[1]+=ai[1]/g->V;if(j<n){fn[2*sl]=aj[0]/g->V;fn[2*sl+1]=aj[1]/g->V;}}
+  out[i][0]=own[0];out[i][1]=own[1];}
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int t=0;t<n;t++){double a0=0,a1=0;
+  for(long z=vp_io[t];z<vp_io[t+1];z++){if(!(vp_inc[z]&2))continue;const long sl=vp_inc[z]>>2;const int i=vp_own[sl];
+   const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);a0+=vp_sign(f->mirror,0)*fn[2*sl];a1+=vp_sign(f->mirror,1)*fn[2*sl+1];}
+  out[t][0]+=a0;out[t][1]+=a1;}
+}
+static void sn_BK(const SharedGraph*g,int sweeps,const double*b,double*u,double*res,double*x){
+ const int n=g->n;
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++)u[i]=0;
+ for(int it=0;it<sweeps;it++){shared_residual(g,b,u,res);shared_block_solve(g,res,x);
+  #pragma omp parallel for schedule(static) if(n>vp_par_min())
+  for(int i=0;i<n;i++)u[i]+=.5*x[i];}
+}
+static double (*vp_gdrift)[2]=NULL;static int vp_gdrift_cap=0,vp_gdrift_n=0;static const GfsVarPressureWorkspace*vp_gdrift_w=NULL;
+/* correction of the generator velocity of the first cap cells from the last evaluation of workspace w (0 if none) */
+int gfs_var_generator_drift(const GfsVarPressureWorkspace*w,int cap,double(*out)[2]){
+ if(!w||w!=vp_gdrift_w||!vp_gdrift)return 0;
+ const int m=cap<vp_gdrift_n?cap:vp_gdrift_n;for(int i=0;i<m;i++){out[i][0]=vp_gdrift[i][0];out[i][1]=vp_gdrift[i][1];}return vp_gdrift_n;}
 static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureState *s,
                                       FaceShapeCell *c,GfsVarPressureRate *r,double *heat_total,int *active)
 {
@@ -167,7 +216,129 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
     if(!pressure_network(w,s,c,&graph,&audit,deposition,&solves))goto done;
     *active=audit.active;w->performance.linear_solves+=solves;w->performance.linear_seconds+=omp_get_wtime()-started;
     if(vp_bound_coupled()&&!coupled_frequency(w,s,&graph))goto done;
+    double*sn_p2=NULL;
+    if(vp_site_norm()&&!vp_no_kinematic()&&vp_metric_split()>=2&&vp_weight_local()&&vp_inc_ok&&vp_inc_n==n&&vp_inc_geom==w->mesh.geometry&&!vp_halo_sync&&!vp_cen_have){
+     static int ms=-1;static double om=-1;if(ms<0){const char*e=getenv("GFS_VAR_SITE_SWEEPS");ms=e?atoi(e):12;if(ms<1)ms=1;e=getenv("GFS_VAR_SITE_OMEGA");om=e?atof(e):1;if(!(om>0))om=1;}
+     const int msw=vp_weight_local();const long T=vp_fo[n];
+     double(*vv)[2]=malloc((size_t)n*sizeof(*vv)),(*ee)[2]=malloc((size_t)n*sizeof(*ee)),(*dl)[2]=vp_calloc((size_t)n+1,sizeof(*dl)),(*tv)[2]=malloc((size_t)n*sizeof(*tv));
+     double(*yy)[2]=vp_calloc((size_t)n+1,sizeof(*yy)),(*qq)[2]=vp_calloc((size_t)n+1,sizeof(*qq)),(*Ci)[4]=malloc((size_t)n*sizeof(*Ci));
+     double*fn=malloc((2*(size_t)T+2)*sizeof(double)),*tau=vp_calloc((size_t)n+1,sizeof(double)),*da=malloc((size_t)n*sizeof(double)),*lt=malloc((size_t)n*sizeof(double));
+     double*pt=malloc((size_t)n*sizeof(double)),*nq=malloc((size_t)n*sizeof(double)),*res=malloc((size_t)n*sizeof(double)),*xx=malloc((size_t)n*sizeof(double));
+     sn_p2=malloc((size_t)n*sizeof(double));
+     if(!vv||!ee||!dl||!tv||!yy||!qq||!Ci||!fn||!tau||!da||!lt||!pt||!nq||!res||!xx||!sn_p2){fprintf(stderr,"[site norm] allocation failed\n");goto done;}
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++){vv[i][0]=s[i].v[0];vv[i][1]=s[i].v[1];}
+     sn_C(w,n,(const double(*)[2])vv,tv);
+     /* e = C v - v + D a_kin; inverse of the diagonal blocks C_ii */
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;double e0=tv[i][0]-vv[i][0],e1=tv[i][1]-vv[i][1],c00=0,c01=0,c10=0,c11=0;
+      if(g->V>0)for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j<0)continue;
+       if(j<n&&!f->mirror&&j!=i){const double b=f->area*(graph.kin[i]-graph.kin[j])/(2*f->distance*g->V);e0+=b*(f->centroid[0]-g->centroid[0]);e1+=b*(f->centroid[1]-g->centroid[1]);}
+       for(int m=0;m<f->count;m++){const GfsFvPoint*P=g->point+f->point+m;const double*x=P->x,wq=P->weight/(f->distance*g->V),a0=x[0]-g->centroid[0],a1=x[1]-g->centroid[1];
+        c00+=wq*a0*x[0];c01+=wq*a0*x[1];c10+=wq*a1*x[0];c11+=wq*a1*x[1];}}
+      const double det=c00*c11-c01*c10;
+      if(g->V>0&&fabs(det)>1e-6){Ci[i][0]=c11/det;Ci[i][1]=-c01/det;Ci[i][2]=-c10/det;Ci[i][3]=c00/det;}else{Ci[i][0]=Ci[i][3]=1;Ci[i][1]=Ci[i][2]=0;e0=e1=0;}
+      ee[i][0]=e0;ee[i][1]=e1;}
+     for(int it=0;it<ms;it++){sn_C(w,n,(const double(*)[2])dl,tv);
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int i=0;i<n;i++){const double r0=-ee[i][0]-tv[i][0],r1=-ee[i][1]-tv[i][1];dl[i][0]+=om*(Ci[i][0]*r0+Ci[i][1]*r1);dl[i][1]+=om*(Ci[i][2]*r0+Ci[i][3]*r1);}}
+     {static long dc=0;if(dc++%500==0){sn_C(w,n,(const double(*)[2])dl,tv);double se=0,sr=0,dmin=1e300;for(int i=0;i<n;i++){const double h2=w->mesh.geometry[i].V;if(!(h2>0))continue;
+        se+=(ee[i][0]*ee[i][0]+ee[i][1]*ee[i][1])/h2;const double r0=ee[i][0]+tv[i][0],r1=ee[i][1]+tv[i][1];sr+=(r0*r0+r1*r1)/h2;const double det=1/(Ci[i][0]*Ci[i][3]-Ci[i][1]*Ci[i][2]);if(det<dmin)dmin=det;}
+       fprintf(stderr,"[site norm] rms e/sqrtV %.4e, residual after %d sweeps (omega %.2f) %.4e, smallest det C_ii %.3g\n",sqrt(se/n),ms,om,sqrt(sr/n),dmin);}}
+     /* weights follow the sites: tau(delta) on the edges (serial, edge order), da = B_K tau */
+     for(int k=0;k<graph.nf;k++){const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;if(e.i==e.j)continue;
+      const double coef=2*f->distance*shared_edge_K(e);double gen=0;
+      for(int d=0;d<2;d++)gen+=(f->centroid[d]*dl[e.i][d]+(f->r[d]-f->centroid[d])*vp_sign(f->mirror,d)*dl[e.j][d])/f->distance;
+      tau[e.i]-=coef*gen;tau[e.j]+=coef*gen;}
+     sn_BK(&graph,msw,tau,da,res,xx);
+     /* volume rate of the site motion into the bisector rate; weight rates; load l~ = H^T P */
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;double dq=0,l=0,own[2]={0,0};
+      for(int k=0;k<g->faces;k++){const GfsFvNativeFace*f=g->face+k;const int j=f->j;const long sl=vp_fo[i]+k;fn[2*sl]=fn[2*sl+1]=0;if(j<0)continue;
+       double gen=0;for(int d=0;d<2;d++){gen+=f->centroid[d]*dl[i][d]/f->distance;if(j<n)gen+=(f->r[d]-f->centroid[d])*vp_sign(f->mirror,d)*dl[j][d]/f->distance;}
+       dq+=f->area*gen;
+       for(int d=0;d<2;d++){own[d]+=s[i].P*f->area*f->centroid[d]/f->distance;if(j<n)fn[2*sl+d]=s[i].P*f->area*(f->r[d]-f->centroid[d])/f->distance;}
+       if(!f->mirror&&j!=i)l+=f->area*(s[i].P-(j<n?s[j].P:0))/(2*f->distance);}
+      w->bv[i]+=dq;lt[i]=l;yy[i][0]=own[0];yy[i][1]=own[1];}
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int t=0;t<n;t++){double a0=0,a1=0;
+      for(long z=vp_io[t];z<vp_io[t+1];z++){if(!(vp_inc[z]&2))continue;const long sl=vp_inc[z]>>2;const int i=vp_own[sl];
+       const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);a0+=vp_sign(f->mirror,0)*fn[2*sl];a1+=vp_sign(f->mirror,1)*fn[2*sl+1];}
+      yy[t][0]+=a0;yy[t][1]+=a1;graph.rate[t]+=da[t];graph.kin[t]+=da[t];}
+     sn_BK(&graph,msw,lt,pt,res,xx);
+     for(int k=0;k<graph.nf;k++){const SharedEdge e=graph.edge[k];const GfsFvNativeFace*f=e.f;if(e.i==e.j)continue;
+      const double gq=2*f->distance*shared_edge_K(e)*(pt[e.i]-pt[e.j]);
+      for(int d=0;d<2;d++){yy[e.i][d]-=gq*f->centroid[d]/f->distance;yy[e.j][d]-=gq*vp_sign(f->mirror,d)*(f->r[d]-f->centroid[d])/f->distance;}}
+     /* q = J^T y */
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++){tv[i][0]=yy[i][0];tv[i][1]=yy[i][1];}
+     for(int it=0;it<ms;it++){
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int i=0;i<n;i++){ee[i][0]=om*(Ci[i][0]*tv[i][0]+Ci[i][2]*tv[i][1]);ee[i][1]=om*(Ci[i][1]*tv[i][0]+Ci[i][3]*tv[i][1]);qq[i][0]+=ee[i][0];qq[i][1]+=ee[i][1];}
+      sn_CT(w,n,(const double(*)[2])ee,vv,fn);
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int i=0;i<n;i++){tv[i][0]-=vv[i][0];tv[i][1]-=vv[i][1];}}
+     /* F = -(C^T - 1) q - T^T B_K D^T q */
+     sn_CT(w,n,(const double(*)[2])qq,vv,fn);
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++){r[i].force[0]+=qq[i][0]-vv[i][0];r[i].force[1]+=qq[i][1]-vv[i][1];}
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int t=0;t<n;t++){double acc=0;
+      for(long z=vp_io[t];z<vp_io[t+1];z++){const long sl=vp_inc[z]>>2;const int role=(int)(vp_inc[z]&3),i=vp_own[sl];
+       const GfsFvGeometry*g=w->mesh.geometry+i;const GfsFvNativeFace*f=g->face+(sl-vp_fo[i]);const int j=f->j;
+       if(j<0||j>=n||f->mirror||j==i||!(g->V>0))continue;
+       const double b0=f->area*(f->centroid[0]-g->centroid[0])/(2*f->distance*g->V),b1=f->area*(f->centroid[1]-g->centroid[1])/(2*f->distance*g->V);
+       if(role&1)acc+=b0*qq[t][0]+b1*qq[t][1];if(role&2)acc-=b0*qq[i][0]+b1*qq[i][1];}
+      nq[t]=acc;}
+     sn_BK(&graph,msw,nq,sn_p2,res,xx);
+     #pragma omp parallel for schedule(static) if(n>vp_par_min())
+     for(int i=0;i<n;i++)graph.peff[i]-=sn_p2[i];
+     if(vp_gdrift_cap<n){free(vp_gdrift);vp_gdrift=malloc((size_t)n*sizeof(*vp_gdrift));vp_gdrift_cap=vp_gdrift?n:0;}
+     if(vp_gdrift){for(int i=0;i<n;i++){vp_gdrift[i][0]=dl[i][0];vp_gdrift[i][1]=dl[i][1];}vp_gdrift_n=n;vp_gdrift_w=w;}
+     {static long calls=0;if(calls++%500==0){double se=0,sd=0;for(int i=0;i<n;i++){const double h2=w->mesh.geometry[i].V;if(!(h2>0))continue;se+=(ee[i][0]*0);sd+=(dl[i][0]*dl[i][0]+dl[i][1]*dl[i][1])/h2;}
+       fprintf(stderr,"[site norm] cells %d rms |delta|/sqrtV %.4e\n",n,sqrt(sd/n));(void)se;}}
+     free(vv);free(ee);free(dl);free(tv);free(yy);free(qq);free(Ci);free(fn);free(tau);free(da);free(lt);free(pt);free(nq);free(res);free(xx);
+    }
     if(!vp_no_kinematic())kinetic_trace_transpose(w,c,r,&graph);
+    if(sn_p2){for(int i=0;i<n;i++)graph.peff[i]+=sn_p2[i];free(sn_p2);sn_p2=NULL;}
+    /* GFS_VAR_CENTROID_FIT: reaction of the centroid term. The right-hand side -N^T omega g0 depends on the velocities
+     * through g0 = (C - 1) v; with p = peff (the K-slip of the load, as in kinetic_trace_transpose) the force is
+     * -(C - 1)^T z, z_i = omega_i sum_f beta_if (p_i - p_j): on i  z_i - C_ii^T z_i, on a neighbour j  -C_ij^T z_i
+     * (C^T z as the offset force above: 1/(V d_f) int_f [z.(x - c_i)] (x - x_i) dA and ... (x_j - x) dA). No heat. */
+    if(vp_cen_have&&vp_cen_geom==w->mesh.geometry){
+      double*fn=vp_calloc(2*(size_t)vp_fo[n]+2,sizeof(double)),(*fs)[2]=vp_calloc((size_t)n+1,sizeof(*fs));
+      if(!fn||!fs){free(fn);free(fs);goto done;}
+      vp_cen_forward(n,graph.peff,NULL,vp_cen_z);
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int i=0;i<n;i++){
+       const GfsFvGeometry*g=w->mesh.geometry+i;const double V=g->V,z0=vp_cen_z[i][0],z1=vp_cen_z[i][1];
+       if(!(V>0)||(z0==0&&z1==0))continue;
+       double gii[2]={0,0};
+       for(int q=0;q<g->faces;q++){
+        const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<0||j>=n)continue;
+        double ai[2]={0,0},aj[2]={0,0};
+        for(int m=0;m<f->count;m++){
+         const GfsFvPoint*P=g->point+f->point+m;const double*x=P->x;
+         const double ph=P->weight*(z0*(x[0]-g->centroid[0])+z1*(x[1]-g->centroid[1]))/f->distance;
+         ai[0]+=ph*x[0];ai[1]+=ph*x[1];aj[0]+=ph*(f->r[0]-x[0]);aj[1]+=ph*(f->r[1]-x[1]);
+        }
+        gii[0]+=ai[0]/V;gii[1]+=ai[1]/V;
+        const long sl=vp_fo[i]+q;fn[2*sl]=-aj[0]/V;fn[2*sl+1]=-aj[1]/V;
+       }
+       fs[i][0]=z0-gii[0];fs[i][1]=z1-gii[1];
+      }
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int t=0;t<n;t++){
+       double a0=fs[t][0],a1=fs[t][1];
+       for(long q=vp_io[t];q<vp_io[t+1];q++){
+        if(!(vp_inc[q]&2))continue;
+        const long sl=vp_inc[q]>>2;const int i=vp_own[sl];const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);
+        a0+=vp_sign(f->mirror,0)*fn[2*sl];a1+=vp_sign(f->mirror,1)*fn[2*sl+1];
+       }
+       r[t].force[0]+=a0;r[t].force[1]+=a1;
+      }
+      free(fn);free(fs);
+    }
     /* reaction of the local ownership constraint (shared_graph.inc, GFS_VAR_OWNERSHIP_LOCAL): the two
      * generators of an edge held at the limit are pushed apart with 2 lambda r */
     for(int k=0;k<graph.nf;k++){
@@ -189,6 +360,71 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
         }
         c[i].cov_work+=.5*q*(g0-ni);c[j].cov_work+=.5*q*(g0-nj);
     }
+    /* GFS_VAR_OFFSET_SPRING=beta (2026-12-07, user's choice "(3b) offset potential"; default 0 = off). Cause it addresses
+     * (runs/JOBS.txt, diagnostic GFS_VAR_CENTROID_DIAG): one weight per cell fixes the volume of a cell, not its first moment,
+     * so nothing ties the centroid c_i of a cell to its momentum and the offset d_i = x_i - c_i has no restoring force.
+     * Each cell gets the acoustic strain energy of the strain |d_i|/h_i, e_i = 1/2 k_i |d_i|^2 with
+     * k_i = beta gamma P_i V_i / h_i^2 (h_i^2 = V_i in 2D; an offset then oscillates at the sound-crossing frequency of
+     * its cell for beta = 1, inside the acoustic step limit). The forces are -de_i/dx at frozen k_i and weights, with the
+     * centroid derivative of a Laguerre cell (a point x of the face i|j moves along the normal by
+     * [(x-x_i).dx_i + (x_j-x).dx_j]/d): on i  -k_i (d_i - g_ii), on a neighbour j  +k_i g_ij,
+     *   g_ii = 1/V_i sum_f 1/d_f int_f [d_i.(x-c_i)] (x-x_i) dA,   g_ij = 1/(V_i d_f) int_f [d_i.(x-c_i)] (x_j-x) dA.
+     * They sum to zero for a cell without fixed facets (momentum; a solid facet does not move and takes the rest). The work
+     * of the forces of cell i is exchanged with the heat of cell i (heat_i = -sum_k F_k.v_k), so the total energy is exact
+     * and e_i is part of the thermal energy of its cell, not a separate store. Fixed solid facets and exterior samples take
+     * no force and no work. Parallel: per-cell terms, then a gather over the incidence lists in slot order. */
+    {static double beta=-1;if(beta<0){const char*e=getenv("GFS_VAR_OFFSET_SPRING");beta=e?atof(e):0;if(!(beta>0)||!isfinite(beta))beta=0;}
+     if(beta>0){
+      const int par=vp_inc_ok&&vp_inc_n==n&&vp_inc_geom==w->mesh.geometry&&n>vp_par_min();
+      long*fo=par?vp_fo:malloc((size_t)(n+1)*sizeof(long));
+      if(!fo)goto done;
+      if(!par){fo[0]=0;for(int i=0;i<n;i++)fo[i+1]=fo[i]+w->mesh.geometry[i].faces;}
+      double*fn=vp_calloc(2*(size_t)fo[n]+2,sizeof(double)),(*fs)[2]=vp_calloc((size_t)n+1,sizeof(*fs));
+      if(!fn||!fs){free(fn);free(fs);if(!par)free(fo);goto done;}
+      const double gam=w->c.gamma;
+      #pragma omp parallel for schedule(static) if(n>vp_par_min())
+      for(int i=0;i<n;i++){
+       const GfsFvGeometry*g=w->mesh.geometry+i;const double V=g->V;if(!(V>0))continue;
+       const double d0=-g->centroid[0],d1=-g->centroid[1];      /* d_i = x_i - c_i (the stored centroid is relative to the generator) */
+       if(d0==0&&d1==0)continue;
+       const double k=beta*gam*s[i].P;                            /* gamma P V / h^2, h^2 = V */
+       double gii[2]={0,0},power=0;
+       for(int q=0;q<g->faces;q++){
+        const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<0)continue;      /* a fixed solid facet does not move */
+        double ai[2]={0,0},aj[2]={0,0};
+        for(int m=0;m<f->count;m++){
+         const GfsFvPoint*P=g->point+f->point+m;const double*x=P->x;
+         const double ph=P->weight*(d0*(x[0]-g->centroid[0])+d1*(x[1]-g->centroid[1]))/f->distance;
+         ai[0]+=ph*x[0];ai[1]+=ph*x[1];aj[0]+=ph*(f->r[0]-x[0]);aj[1]+=ph*(f->r[1]-x[1]);
+        }
+        gii[0]+=ai[0]/V;gii[1]+=ai[1]/V;
+        if(j<n){const long sl=fo[i]+q;
+         for(int t=0;t<2;t++){const double F=k*aj[t]/V;fn[2*sl+t]=F;power+=F*vp_sign(f->mirror,t)*s[j].v[t];}}
+       }
+       for(int t=0;t<2;t++){const double F=-k*((t?d1:d0)-gii[t]);fs[i][t]=F;power+=F*s[i].v[t];}
+       deposition[i]-=power;
+      }
+      if(par){
+       #pragma omp parallel for schedule(static)
+       for(int t=0;t<n;t++){
+        double a0=fs[t][0],a1=fs[t][1];
+        for(long q=vp_io[t];q<vp_io[t+1];q++){
+         if(!(vp_inc[q]&2))continue;
+         const long sl=vp_inc[q]>>2;const int i=vp_own[sl];const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);
+         a0+=vp_sign(f->mirror,0)*fn[2*sl];a1+=vp_sign(f->mirror,1)*fn[2*sl+1];
+        }
+        r[t].force[0]+=a0;r[t].force[1]+=a1;
+       }
+      }else{
+       for(int i=0;i<n;i++){
+        const GfsFvGeometry*g=w->mesh.geometry+i;r[i].force[0]+=fs[i][0];r[i].force[1]+=fs[i][1];
+        for(int q=0;q<g->faces;q++){const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<0||j>=n)continue;
+         const long sl=fo[i]+q;for(int t=0;t<2;t++)r[j].force[t]+=vp_sign(f->mirror,t)*fn[2*sl+t];}
+       }
+       free(fo);
+      }
+      free(fn);free(fs);
+     }}
     long double heat=0;
     static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
     #pragma omp parallel for schedule(static) if(n>vp_par_min())
@@ -202,6 +438,95 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
         r[i].heat+=deposition[i];
     }
     for(int i=0;i<n;i++)heat+=deposition[i];      /* the sum in the serial order */
+    /* GFS_VAR_CENTROID_DIAG=x0,y0,R[,every] (DIAGNOSTIC, print only, 2026-12-07): close-pair mode. For the cells whose
+     * generator lies within R of (x0,y0): centroid velocity implied by the rates of this evaluation (generators at v,
+     * weights at graph.rate = kinematic part graph.kin + pressure-jump part), from the face normal speed of the
+     * Laguerre face (appendix: w_n = [(x-x_i).v_i + (x_j-x).v_j]/d + (Wdot_i-Wdot_j)/(2d)) integrated with the face
+     * points: cdot = (int x w_n - c Vdot)/V. Its deviation from the cell velocity v_i is the rate at which the offset
+     * x_i - c_i changes; reported along the offset direction (positive = offset grows), in sqrt(V) per unit time. */
+    {static int on=-1;static double zx=0,zy=0,zr=0;static long every=50,calls=0;
+     if(on<0){const char*e=getenv("GFS_VAR_CENTROID_DIAG");on=0;long ev=50;if(e&&(sscanf(e,"%lf,%lf,%lf,%ld",&zx,&zy,&zr,&ev)>=3||sscanf(e,"%lf:%lf:%lf:%ld",&zx,&zy,&zr,&ev)>=3)){on=1;every=ev>0?ev:1;}      /* ":" also: sbatch --export splits at "," */}
+     if(on&&(calls++%every)==0){
+      double sg[4]={0},sq[4]={0},soff=0,pmis=0,pp=0,pk=0,kk=0,rr=0;int cnt=0,skipped=0;double big[4]={0};
+      for(int i=0;i<n;i++){
+       const double ex=s[i].x[0]-zx,ey=s[i].x[1]-zy;if(ex*ex+ey*ey>zr*zr)continue;
+       const GfsFvGeometry*g=w->mesh.geometry+i;const double V=g->V;if(!(V>0))continue;
+       double M[3][2]={{0}},Vd[3]={0};int bad=0;
+       for(int k=0;k<g->faces&&!bad;k++){
+        const GfsFvNativeFace*f=g->face+k;const int j=f->j;
+        if(j<0)continue;                    /* fixed solid facet: no motion */
+        if(j>=n){bad=1;break;}               /* exterior sample: its rate is not in this graph */
+        double vj[2];for(int d=0;d<2;d++)vj[d]=vp_sign(f->mirror,d)*s[j].v[d];
+        const double dd=f->distance,rt=(graph.rate[i]-graph.rate[j])/(2*dd),rk=(graph.kin[i]-graph.kin[j])/(2*dd);
+        double wsum=0,cx=0,cy=0;
+        for(int q=0;q<f->count;q++){
+         const GfsFvPoint*P=g->point+f->point+q;const double*x=P->x,wq=P->weight;
+         const double gen=((x[0]*s[i].v[0]+x[1]*s[i].v[1])+((f->r[0]-x[0])*vj[0]+(f->r[1]-x[1])*vj[1]))/dd;
+         const double wn[3]={gen+rt,gen+rk,gen};
+         for(int m=0;m<3;m++){Vd[m]+=wq*wn[m];M[m][0]+=wq*x[0]*wn[m];M[m][1]+=wq*x[1]*wn[m];}
+         wsum+=wq;cx+=wq*x[0];cy+=wq*x[1];
+        }
+        if(wsum>0)pmis=fmax(pmis,hypot(cx/wsum-f->centroid[0],cy/wsum-f->centroid[1])/sqrt(V));
+       }
+       if(bad){skipped++;continue;}
+       const double*gc=g->centroid,oc=hypot(gc[0],gc[1]),h=sqrt(V);if(!(oc>0))continue;
+       const double e0=-gc[0]/oc,e1=-gc[1]/oc;      /* offset direction x_i - c_i */
+       double cd[3][2];for(int m=0;m<3;m++)for(int d=0;d<2;d++)cd[m][d]=(M[m][d]-gc[d]*Vd[m])/V;
+       /* 0: total - v_i, 1: kinematic part - v_i, 2: pressure-jump part (total - kinematic), 3: generators only - v_i */
+       double dv[4][2];for(int d=0;d<2;d++){dv[0][d]=cd[0][d]-s[i].v[d];dv[1][d]=cd[1][d]-s[i].v[d];dv[2][d]=cd[0][d]-cd[1][d];dv[3][d]=cd[2][d]-s[i].v[d];}
+       for(int m=0;m<4;m++){const double al=-(dv[m][0]*e0+dv[m][1]*e1)/h,mg=hypot(dv[m][0],dv[m][1])/h;sg[m]+=al;sq[m]+=mg*mg;if(mg>big[m])big[m]=mg;}
+       {double pg[2];for(int a=0;a<2;a++)pg[a]=c[i].gradv[a][0]*gc[0]+c[i].gradv[a][1]*gc[1];      /* anchoring error G_i (c_i - x_i) */
+        pp+=pg[0]*pg[0]+pg[1]*pg[1];pk+=pg[0]*dv[1][0]+pg[1]*dv[1][1];kk+=dv[1][0]*dv[1][0]+dv[1][1]*dv[1][1];
+        rr+=(dv[1][0]-pg[0])*(dv[1][0]-pg[0])+(dv[1][1]-pg[1])*(dv[1][1]-pg[1]);}
+       soff+=oc/h;cnt++;
+      }
+      if(cnt)fprintf(stderr,"[CENTROID_DIAG] cells %d (skipped %d) mean offset/sqrtV %.4f | offset growth along the offset, mean [total kin slip gen] %.4f %.4f %.4f %.4f | rms |cdot-v|/sqrtV [total kin slip gen] %.4f %.4f %.4f %.4f | max %.3g %.3g %.3g %.3g | face-point check %.1e\n",
+       cnt,skipped,soff/cnt,sg[0]/cnt,sg[1]/cnt,sg[2]/cnt,sg[3]/cnt,sqrt(sq[0]/cnt),sqrt(sq[1]/cnt),sqrt(sq[2]/cnt),sqrt(sq[3]/cnt),big[0],big[1],big[2],big[3],pmis);
+      if(cnt)fprintf(stderr,"[CENTROID_DIAG] anchoring test: kinematic deviation vs G_i(c_i-x_i): cosine %.4f, |kin dev| rms %.4g, |G(c-x)| rms %.4g, residual rms %.4g (absolute velocity units)\n",
+       pk/sqrt(fmax(pp*kk,1e-300)),sqrt(kk/cnt),sqrt(pp/cnt),sqrt(rr/cnt));
+     }}
+    /* GFS_VAR_FACE_RESID_DIAG=every (DIAGNOSTIC, print only, 2026-12-07, user: "the face velocity from the dynamic weights
+     * does not match the generator velocity in 2D and above; the least-squares fit fails under some condition").
+     * Per interior face: normal speed of the face at its centroid from the generators alone (gen), with the kinematic
+     * weight rates (kin) and with the complete rates (tot), against the reconstructed fluid velocity there (target, mean
+     * of the two linear traces). Area-weighted rms over all faces, in units of the rms normal velocity jump of the pairs. */
+    {static long every=-1,calls=0;if(every<0){const char*e=getenv("GFS_VAR_FACE_RESID_DIAG");every=e?atol(e):0;if(every<0)every=0;}
+     if(every>0&&(calls++%every)==0){
+      double sa=0,sg=0,sk=0,st=0,sj=0,mk=0;long nf=0,nbad=0;
+      #pragma omp parallel for schedule(static) reduction(+:sa,sg,sk,st,sj,nf,nbad) reduction(max:mk)
+      for(int i=0;i<n;i++){
+       const GfsFvGeometry*g=w->mesh.geometry+i;
+       for(int q=0;q<g->faces;q++){
+        const GfsFvNativeFace*f=g->face+q;const int j=f->j;if(j<=i||j>=n||f->mirror)continue;
+        const double dd=f->distance,A=f->area;double gen=0,tar=0,jmp=0;
+        for(int a2=0;a2<2;a2++){
+         gen+=(f->centroid[a2]*s[i].v[a2]+(f->r[a2]-f->centroid[a2])*s[j].v[a2])/dd;
+         double ti=s[i].v[a2],tj=s[j].v[a2];
+         for(int e=0;e<2;e++){ti+=c[i].gradv[a2][e]*f->centroid[e];tj+=c[j].gradv[a2][e]*(f->centroid[e]-f->r[e]);}
+         tar+=.5*(ti+tj)*f->normal[a2];jmp+=(s[j].v[a2]-s[i].v[a2])*f->normal[a2];
+        }
+        const double rk=gen+(graph.kin[i]-graph.kin[j])/(2*dd)-tar,rt=gen+(graph.rate[i]-graph.rate[j])/(2*dd)-tar,rg=gen-tar;
+        sa+=A;sg+=A*rg*rg;sk+=A*rk*rk;st+=A*rt*rt;sj+=A*jmp*jmp;nf++;
+        const double cs=sqrt(w->c.gamma*s[i].P*s[i].V/s[i].m);if(fabs(rk)>mk)mk=fabs(rk);if(fabs(rk)>.1*cs)nbad++;
+       }
+      }
+      if(sa>0)fprintf(stderr,"[FACE_RESID_DIAG] faces %ld rms normal jump %.4e | face speed minus fluid speed, rms: generators only %.4e, + kinematic weight rates %.4e, complete rates %.4e | ratio kin/gen %.4f | max |kin resid| %.4e, faces above 0.1 c: %ld\n",
+       nf,sqrt(sj/sa),sqrt(sg/sa),sqrt(sk/sa),sqrt(st/sa),sqrt(sk/fmax(sg,1e-300)),mk,nbad);
+     }}
+    /* GFS_VAR_GEN_DRIFT=1 (TEST, user 2026-12-07 "worth a look"; default off): the generator of a cell moves with the
+     * reconstructed fluid velocity at its own position, v_i + G_i (x_i - c_i), instead of the cell-mean velocity v_i
+     * (a generator that sits at the wall end of a compressing wall cell otherwise runs into the wall at the mean speed).
+     * The library only provides the correction of the last evaluation; the runner adds it to the drift. The rates of the
+     * operator are unchanged (they assume generators at v_i), so this is a consistency experiment, not a closed scheme. */
+    {static int on=-1;if(on<0){const char*e=getenv("GFS_VAR_GEN_DRIFT");on=e&&!strcmp(e,"1");}
+     if(on&&!vp_site_norm()){
+      if(vp_gdrift_cap<n){free(vp_gdrift);vp_gdrift=malloc((size_t)n*sizeof(*vp_gdrift));vp_gdrift_cap=vp_gdrift?n:0;}
+      if(vp_gdrift){
+       #pragma omp parallel for schedule(static) if(n>vp_par_min())
+       for(int i=0;i<n;i++){const double*gc=w->mesh.geometry[i].centroid;
+        for(int a2=0;a2<2;a2++)vp_gdrift[i][a2]=-(c[i].gradv[a2][0]*gc[0]+c[i].gradv[a2][1]*gc[1]);}
+       vp_gdrift_n=n;vp_gdrift_w=w;}
+     }}
     *heat_total=heat; ok=1;
 done:
     free(deposition);shared_free(&graph);

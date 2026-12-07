@@ -142,6 +142,10 @@ static int vp_av_off(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_
  * the rate u/d and leaves sideways at the sound speed over the cell size, so its over-pressure is rho c u (l/d);
  * for a pair that fills its two cells (any affinely deformed lattice) l = d and nothing changes. The fixed-weight
  * law (gfs_variational_pair_pressure) has the same factor with l = sqrt(V). vp_squeeze_last = F of the last call. */
+/* GFS_VAR_WALL_SQUEEZE=1 (2026-12-07, user: "the wall gives the generator no force"; default off): the head-on
+ * repulsion also acts on a facet of the fixed solid body, against the mirror image of the cell across the facet
+ * (f->r, the image that the wall viscosity already uses), as it does at a reflecting wall of the box. */
+static int vp_wall_squeeze(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_WALL_SQUEEZE");v=e&&!strcmp(e,"1");}return v;}
 static int vp_av_squeeze(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_AV_SQUEEZE");v=e?atoi(e):0;}return v;}
 static _Thread_local double vp_squeeze_last=1;
 /* GFS_VAR_AV_SQUEEZE=2 (2026-11-29): the same factor, but only the EXCESS q(F delta) - q(delta) is the repulsion, and
@@ -220,7 +224,7 @@ static double vp_cyl_pair_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressu
   if(diag&&j>i&&j<w->c.n){
 #pragma omp critical(avdiag)
    fprintf(stderr,"[AVDIAG] c d=%.6g h=%.6g A=%.6g u=%.6g rec=%.6g frac=%.4g delta=%.6g z=%.4g r=%.4g\n",f->distance,sqrt(s[i].V),contact,closing,reconstructed,fraction,active,hypot(z[0]-.5*f->r[0],z[1]-.5*f->r[1]),hypot(s[i].x[0]-.5,s[i].x[1]-.5));}}
- if((vp_av_squeeze()==2||vp_av_squeeze()==3)&&f->j>=0){
+ if((vp_av_squeeze()==2||vp_av_squeeze()==3)&&(f->j>=0||vp_wall_squeeze())){
   const double qb=vp_pair_q(active,w->c.gamma,rhoi,rhoj,ci,cj),share=vp_share,db=vp_last_delta;
   vp_squeeze_last=vp_squeeze_factor(w,s,i,f);
   /* GFS_VAR_AV_SQUEEZE=3 (Astra consultation 5, proposal 1): the repulsion is driven by the approach of the pair that
@@ -235,7 +239,7 @@ static double vp_cyl_pair_viscosity(GfsVarPressureWorkspace*w,const GfsVarPressu
   }
   return qb;
  }
- if(vp_av_squeeze()&&f->j>=0){vp_squeeze_last=vp_squeeze_factor(w,s,i,f);return vp_pair_q(active*vp_squeeze_last,w->c.gamma,rhoi,rhoj,ci,cj);}
+ if(vp_av_squeeze()&&(f->j>=0||vp_wall_squeeze())){vp_squeeze_last=vp_squeeze_factor(w,s,i,f);return vp_pair_q(active*vp_squeeze_last,w->c.gamma,rhoi,rhoj,ci,cj);}
  return vp_pair_q(active,w->c.gamma,rhoi,rhoj,ci,cj);
 #else
  if(heldout_output)heldout_viscosity_measure(w,s,i,f,contact,closing,reconstructed,

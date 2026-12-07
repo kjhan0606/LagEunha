@@ -20,7 +20,7 @@ R=runs/merge_test/$TAG; mkdir -p $R; ic=$IC
 for T in $TLIST; do o=$R/to_t$T
  if ! grep -q '"rc": 0' $R/local_t$T.out 2>/dev/null; then
   [ -d $o ] && mv $o $o.aborted_$(date +%s)
-  python3 src2d/run2d.py --env runs/subcyl_env_re20c.json --ic $ic --params $PARAMS --tstop $T --exe build2d/$VER/native.exe --lib build2d/$VER/libpressure_variational.so --out $o --cores $CORES --dump-dt 0.25 --set OMP_NUM_THREADS=16 $EXTRA > $R/local_t$T.out 2>&1
+  python3 src2d/run2d.py --env runs/subcyl_env_re20c.json --ic $ic --params $PARAMS --tstop $T --exe build2d/$VER/native.exe --lib build2d/$VER/libpressure_variational.so --out $o --cores $CORES --dump-dt ${DUMPDT:-0.25} --set OMP_NUM_THREADS=16 $EXTRA > $R/local_t$T.out 2>&1
   echo "[$(date '+%Y-%m-%d %H:%M')] merge_test $TAG ($VER $EXTRA) to t=$T (Slurm $SLURM_JOB_ID): $(tail -c 160 $R/local_t$T.out | tr '\n' ' ')" >> runs/JOBS.txt
   grep -q '"rc": 0' $R/local_t$T.out || exit 1
  fi

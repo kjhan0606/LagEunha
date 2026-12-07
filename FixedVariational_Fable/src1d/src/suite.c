@@ -277,8 +277,12 @@ static int configure(Suite *s,const char *name,int side,int padding_factor){
  int ids[]={0,BLAST,COLLISION,SHU_OSHER,NOH,LAX,DOUBLE_FAN,CONTACT_OPEN,MOVING_CONTACT_OPEN};
  int k=0;
  while(k<9 && strcmp(name,names[k])) k++;
- if(k==9 || side<2 || padding_factor<1) return 0;
- if(k==0) *sp=(FvOriginalCase){0,1,{.5,1},1.4,.2,{1,.125,1},{0,0,0},{1,.1,1},2,1,1,0};
+ /* "wallslab" (toy of 2026-12-07, not a suite case): uniform gas rho = P = 1 in [0, 0.5] between two reflecting walls,
+  * the slab 0.3 < x < 0.5 moves towards the upper wall at Mach 2; the 1D counterpart of analysis/wall_ic.py --half --step */
+ const int slab=!strcmp(name,"wallslab");
+ if((k==9&&!slab) || side<2 || padding_factor<1) return 0;
+ if(slab) *sp=(FvOriginalCase){0,.5,{.3,.5},1.4,.15,{1,1,1},{0,2.3664319132398464,0},{1,1,1},2,1,1,0};
+ else if(k==0) *sp=(FvOriginalCase){0,1,{.5,1},1.4,.2,{1,.125,1},{0,0,0},{1,.1,1},2,1,1,0};
  else if(!original_case(ids[k],sp)) return 0;
  double h=(sp->hi-sp->lo)/side,signal=0;
  for(int i=0;i<sp->regions;i++){

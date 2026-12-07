@@ -54,7 +54,12 @@ static void kinetic_trace_transpose_serial(GfsVarPressureWorkspace*w,FaceShapeCe
  for(int i=0;i<g->n;i++){
   const GfsFvGeometry*geom=w->mesh.geometry+i;
   for(int k=0;k<geom->faces;k++){
-   const GfsFvNativeFace*f=geom->face+k;int j=f->j;if(j<0)continue;
+   const GfsFvNativeFace*f=geom->face+k;int j=f->j;
+   if(j<0){      /* GFS_VAR_WALL_FIT: the image velocity v - 2 (v.n) n depends on v_i: reaction -2 n (n.b) */
+    if(vp_wall_fit()&&f->distance>0){double t[2],wt=vp_kin_fit_weight(f->area,f->distance),nb=0;vp_grad_sens(c+i,f->r,wt,t);
+     for(int d=0;d<2;d++)nb+=f->normal[d]*(c[i].motion_dual[d][0]*t[0]+c[i].motion_dual[d][1]*t[1]);
+     for(int d=0;d<2;d++)r[i].force[d]-=2*f->normal[d]*nb;}
+    continue;}
    double t[2],wt=vp_kin_fit_weight(f->area,f->distance);
    vp_grad_sens(c+i,f->r,wt,t);
    for(int d=0;d<2;d++){
@@ -122,7 +127,7 @@ static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,Gf
   const GfsFvGeometry*geom=w->mesh.geometry+i;
   for(int k=0;k<geom->faces;k++){
    const GfsFvNativeFace*f=geom->face+k;const long sl=vp_fo[i]+k;
-   if(f->j<0){bq[2*sl]=bq[2*sl+1]=0;continue;}
+   if(f->j<0&&!(vp_wall_fit()&&f->distance>0)){bq[2*sl]=bq[2*sl+1]=0;continue;}
    double t[2],wt=vp_kin_fit_weight(f->area,f->distance);
    vp_grad_sens(c+i,f->r,wt,t);
    for(int d=0;d<2;d++)bq[2*sl+d]=c[i].motion_dual[d][0]*t[0]+c[i].motion_dual[d][1]*t[1];
@@ -131,7 +136,8 @@ static void kinetic_trace_transpose(GfsVarPressureWorkspace*w,FaceShapeCell*c,Gf
  #pragma omp parallel for schedule(static)
  for(int t=0;t<n;t++)for(long q=vp_io[t];q<vp_io[t+1];q++){
   const long sl=vp_inc[q]>>2;const int role=(int)(vp_inc[q]&3),i=vp_own[sl];
-  const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);if(f->j<0)continue;
+  const GfsFvNativeFace*f=w->mesh.geometry[i].face+(sl-vp_fo[i]);
+  if(f->j<0){if(vp_wall_fit()&&(role&1)){const double nb=f->normal[0]*bq[2*sl]+f->normal[1]*bq[2*sl+1];for(int d=0;d<2;d++)r[t].force[d]-=2*f->normal[d]*nb;}continue;}
   for(int d=0;d<2;d++){
    const double b=bq[2*sl+d];
    if(role&1)r[t].force[d]-=b;

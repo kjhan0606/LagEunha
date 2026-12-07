@@ -149,5 +149,7 @@ static SimParameters*gfs_vp_dist_sim;
 static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*,GfsVarPressureState*,GfsVarPressureRate*,GfsVarPressureAudit*);
 static int gfs_vp_whole_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st,GfsVarPressureRate*r,GfsVarPressureAudit*a){
  if(gfs_vp_dist_sim)return gfs_vp_dist_evaluate(w,st,r,a);
- return gfs_vp_mb_on()?gfs_vp_mb_evaluate(w,st,r,a):gfs_var_pressure_evaluate(w,st,r,a);
+ const int ok=gfs_vp_mb_on()?gfs_vp_mb_evaluate(w,st,r,a):gfs_var_pressure_evaluate(w,st,r,a);
+ if(ok&&gfs_vp_gd_on()){double probe[1][2];const int m=gfs_var_generator_drift(w,0,probe);if(m>0){gfs_vp_gd_size(m);if(gfs_vp_gd_n>=m)gfs_var_generator_drift(w,m,gfs_vp_gd);}}
+ return ok;
 }

@@ -14,6 +14,12 @@ typedef struct {
  * velocity field no longer biases the gradient. Cells with fewer than 5 neighbours or a singular matrix keep the
  * linear fit. The sensitivity of the gradient to a neighbour (for every transpose) is qsens . (w q). */
 static int vp_grad_quad(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_GRAD_QUAD");v=e&&!strcmp(e,"1");}return v;}
+/* GFS_VAR_WALL_FIT=1 (2026-12-07, default off; toy runs/toy_collide: the reflecting wall did not behave as real mirror
+ * particles): the least-squares velocity gradient of a cell also takes its own mirror image across a wall face (j < 0,
+ * offset f->r, image velocity v - 2 (v.n) n), as the wall viscosity already does. Without it the reconstruction of a wall
+ * cell does not know that the fluid stops at the wall, and the kinematic weight rates of its faces are those of a free
+ * stream. The dependence of the image on the cell velocity is transposed in kinetic_transpose.inc (power identity). */
+static int vp_wall_fit(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_WALL_FIT");v=e?atoi(e):0;if(v<0||v>2)v=0;}return v;}      /* 2 (TEST): also the pressure-gradient fit takes the image (same pressure; only without a uniform field) */
 static void vp_grad_sens(const FaceShapeCell*c,const double*r,double wt,double t[2]){
  if(c->quad){const double q[5]={r[0],r[1],.5*r[0]*r[0],r[0]*r[1],.5*r[1]*r[1]};
   for(int a=0;a<2;a++){double v=0;for(int k=0;k<5;k++)v+=c->qsens[a][k]*q[k];t[a]=wt*v;}return;}
@@ -254,7 +260,20 @@ static int face_shapes(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,Fac
   double mv[3]={0},rhs_velocity[2][2]={{0}};
   double M5[5][5]={{0}},R5[2][5]={{0}};int nq=0;
   for(int k=0;k<g->faces;k++){
-   const GfsFvNativeFace*f=g->face+k;int j=f->j;if(j<0)continue;
+   const GfsFvNativeFace*f=g->face+k;int j=f->j;
+   if(j<0){
+    if(vp_wall_fit()&&f->distance>0){
+     const double x=f->r[0],y=f->r[1],wv=vp_kin_fit_weight(f->area,f->distance),vn=s[i].v[0]*f->normal[0]+s[i].v[1]*f->normal[1];
+     face_outer(mv,x,y,wv);
+     for(int axis=0;axis<2;axis++){const double jump=-2*vn*f->normal[axis];rhs_velocity[axis][0]+=wv*x*jump;rhs_velocity[axis][1]+=wv*y*jump;}
+     if(vp_grad_quad()){const double q[5]={x,y,.5*x*x,x*y,.5*y*y};nq++;
+      for(int a=0;a<5;a++){for(int b=0;b<5;b++)M5[a][b]+=wv*q[a]*q[b];for(int axis=0;axis<2;axis++)R5[axis][a]+=wv*q[a]*(-2*vn*f->normal[axis]);}}
+     if(vp_wall_fit()==2&&w->c.gravity[0]==0&&w->c.gravity[1]==0){
+      const double cn=g->centroid[0]*f->normal[0]+g->centroid[1]*f->normal[1];
+      const double xx=x-2*cn*f->normal[0],yy=y-2*cn*f->normal[1],dc2=xx*xx+yy*yy;      /* r - c_i + R c_i */
+      if(dc2>0)face_outer(mp,xx,yy,f->area/dc2);}
+    }
+    continue;}
    const GfsVarPressureState*sj=vp_cyl_state(w,s,j);
    double x=f->r[0],y=f->r[1],ap=f->area;
    double velocity_weight=vp_kin_fit_weight(ap,f->distance);
@@ -613,7 +632,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
  if(rhs_par){
   static int wa_h=-1;if(wa_h<0){const char*e=getenv("GFS_VAR_WALL_APPROACH");wa_h=!(e&&!strcmp(e,"0"));}
   static double hfac_h=-1;if(hfac_h<0){const char*e=getenv("GFS_VAR_HESSIAN_BOUND_FACTOR");hfac_h=e?atof(e):1;if(!(hfac_h>0))hfac_h=1;}
-  (void)vp_jump_mode(0);(void)vp_jump_mode(1);(void)vp_av_symmetric();(void)vp_av_squeeze();(void)vp_bound_coupled();
+  (void)vp_jump_mode(0);(void)vp_jump_mode(1);(void)vp_av_symmetric();(void)vp_av_squeeze();(void)vp_wall_squeeze();(void)vp_bound_coupled();
   GfsVarPressureAudit*const a_out=a;
   #pragma omp parallel
   {

@@ -166,6 +166,7 @@ extern int gfs_var_cell_signal(const GfsVarPressureWorkspace*,double*);
  * thermal rate and the mechanical work of that evaluation are carried here. */
 static double *gfs_vp_carry_e=NULL,*gfs_vp_carry_fv=NULL;static int gfs_vp_carry_n=0,gfs_vp_carry_on=0;
 static GfsVarPressureState *gfs_vp_carry_state=NULL;static int gfs_vp_carry_state_n=0;      /* the state of that evaluation (start of the slow part of a patch step) */
+static double gfs_vp_worst_info[8];      /* v241 print only: cell of the worst ratio (index, x, y, V, m, step, bound, held) */
 static double gfs_vp_step_worst=0;      /* largest (own step)/(bound measured at a tick) of the last macro step */
 /* GFS_VAR_CONTACT_ELASTIC=1 (TEST, 2026-12-06, Astra consultation 8): a generator that ended a drift inside the polygon
  * is placed at the mirror image of its overshoot (as gfs_fixed_cylinder_contact: the end point of a straight drift
@@ -194,13 +195,25 @@ static int gfs_vp_cylinder_contact_elastic(double*x,double*y,double*vx,double*vy
  }
  return gfs_fixed_cylinder_gap(*x,*y,&q,qn)>=0;
 }
+/* GFS_VAR_WALL_REFLECT=f (TEST, user 2026-12-07: "reflect when it comes within some distance of the wall"; default 0 = off):
+ * a generator outside the solid but closer to it than f sqrt(V) (its own cell length) that moves towards it has its normal
+ * velocity reflected, v+ = v - 2 (v.n) n, at its position (no displacement): elastic, the wall takes the impulse 2 m v.n
+ * (booked as the contact impulse), the kinetic energy is unchanged. Inside the solid the contact rule below applies. */
+static double gfs_vp_wall_reflect(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_WALL_REFLECT");v=e?atof(e):0;if(!(v>0)||!isfinite(v))v=0;}return v;}
 static int gfs_vp_tick_contact(int elastic,int i,int k,int heldi,double hf,const double*hi,GfsVarPressureState*cur,double (*vh)[2],double (*ah)[2],double*Ust,const double*eprev){
+ const double fr=gfs_vp_wall_reflect(),del=fr>0&&cur[i].V>0?fr*sqrt(cur[i].V):0;
  /* 2026-12-06 (v213): a generator outside the circle through the polygon vertices (radius 0.5 about (2.5, 2)) with a
   * margin of 1e-9 is outside the convex polygon, where the contact routine returns without a change: skip the call */
  {const double dx=cur[i].x[0]-2.5,dy=cur[i].x[1]-2.,r2=dx*dx+dy*dy;
-  if(r2>GFS_VP_CYL_SKIP2&&r2<HUGE_VAL&&isfinite(vh[i][0])&&isfinite(vh[i][1]))return 0;}
+  if(!(del>0)){if(r2>GFS_VP_CYL_SKIP2&&r2<HUGE_VAL&&isfinite(vh[i][0])&&isfinite(vh[i][1]))return 0;}
+  else{const double rs=.5+del+1e-9;if(r2>rs*rs&&r2<HUGE_VAL&&isfinite(vh[i][0])&&isfinite(vh[i][1]))return 0;}}
  const double before=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1]),v0[2]={vh[i][0],vh[i][1]};
- if(!(elastic?gfs_vp_cylinder_contact_elastic:gfs_fixed_cylinder_contact)(&cur[i].x[0],&cur[i].x[1],&vh[i][0],&vh[i][1]))return 7;
+ int shell=0;
+ if(del>0&&isfinite(cur[i].x[0])&&isfinite(cur[i].x[1])&&!gfs_fixed_cylinder_outside_box(cur[i].x[0],cur[i].x[1])){
+  int face;double nn[2];const double gap=gfs_fixed_cylinder_gap(cur[i].x[0],cur[i].x[1],&face,nn);
+  if(gap>=0&&gap<del){shell=1;const double vn=vh[i][0]*nn[0]+vh[i][1]*nn[1];if(vn<0){vh[i][0]-=2*vn*nn[0];vh[i][1]-=2*vn*nn[1];}}}
+ if(!shell&&!(elastic?gfs_vp_cylinder_contact_elastic:gfs_fixed_cylinder_contact)(&cur[i].x[0],&cur[i].x[1],&vh[i][0],&vh[i][1]))return 7;
+ if(shell)elastic=1;      /* bookkeeping of an elastic change (de = 0 up to rounding) */
  if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){gfs_vp_contact_n++;for(int d=0;d<2;d++)gfs_vp_contact_imp[d]-=cur[i].m*(vh[i][d]-v0[d]);}
  const double de=.5*cur[i].m*(vh[i][0]*vh[i][0]+vh[i][1]*vh[i][1])-before;
  if(elastic){if(vh[i][0]!=v0[0]||vh[i][1]!=v0[1]){Ust[i]-=de;      /* de = 0 up to rounding */
@@ -213,12 +226,12 @@ static int gfs_vp_tick_contact(int elastic,int i,int k,int heldi,double hf,const
 /* v215: a lazy held cell whose ticks 1..N-1 cannot wrap (periodic), bounce (reflecting wall) or touch the body (the
  * travel H|v| plus a slack of 1e-9 for the rounding of the N additions keeps it inside [0, 0.999 L), (0, L) and outside
  * the circle of the contact skip) replays only the additions of its drift and the checks of its predicted U and W */
-static int gfs_vp_replay_fast(const GfsVarPressureConfig*c,int cyl,const double x[2],const double v[2],double H){
+static int gfs_vp_replay_fast(const GfsVarPressureConfig*c,int cyl,const double x[2],const double v[2],double H,double del){      /* del: shell of GFS_VAR_WALL_REFLECT (0 = off) */
  if(!isfinite(v[0])||!isfinite(v[1])||!isfinite(x[0])||!isfinite(x[1]))return 0;
  for(int d=0;d<2;d++){const double r=H*fabs(v[d])+1e-9,L=c->L[d];
   if(c->bc[d]==0){if(!(x[d]-r>=0&&x[d]+r<.999*L))return 0;}
   else if(c->bc[d]==1){if(!(x[d]-r>0&&x[d]+r<L))return 0;}}
- if(cyl){const double dx=x[0]-2.5,dy=x[1]-2.;if(!(sqrt(dx*dx+dy*dy)-H*hypot(v[0],v[1])-1e-9>.5+2e-9))return 0;}
+ if(cyl){const double dx=x[0]-2.5,dy=x[1]-2.;if(!(sqrt(dx*dx+dy*dy)-H*hypot(v[0],v[1])-1e-9>.5+2e-9+del))return 0;}
  return 1;
 }
 static int gfs_vp_block_levels(void){static int v=-2;if(v==-2){const char*e=getenv("GFS_VAR_BLOCK_KDK");v=e?atoi(e):-1;if(v>12)v=12;}return v;}
@@ -504,11 +517,11 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
    int kk=k;
    if(lazy&&!act[i]){      /* lazy held cell (k == N here): ticks 1..N now */
     kk=1;
-    if(!dg&&gfs_vp_replay_fast(c,cyl!=NULL,cur[i].x,vh[i],H)){
+    if(!dg&&gfs_vp_replay_fast(c,cyl!=NULL,cur[i].x,vh[i],H,gfs_vp_wall_reflect()>0&&cur[i].V>0?gfs_vp_wall_reflect()*sqrt(cur[i].V):0)){
      double xr[2]={cur[i].x[0],cur[i].x[1]};
      for(;kk<N;kk++){
       double xn[2]={xr[0],xr[1]};
-      for(int d=0;d<2;d++)xn[d]+=hf*vh[i][d];
+      for(int d=0;d<2;d++)xn[d]+=hf*(vh[i][d]+(gfs_vp_gd_on()&&i<gfs_vp_gd_n?gfs_vp_gd[i][d]:0));
       for(int d=0;d<2;d++){const double dq=xn[d]-xr[d];if(fabs(dq)>=.5*c->L[d]){ok=0;bad=i;why=1;}xr[d]=xn[d];}
       const double f=kk*hf,Wk=b[i].W+f*wfresh[i],Uk=b[i].U+f*eprev[i];
       if(!(Uk>0)||!isfinite(Uk)||!isfinite(Wk)){ok=0;bad=i;why=3;}
@@ -534,7 +547,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
      for(int d=0;d<2;d++)vh[i][d]+=.5*hs*g[d];
     }
     if(patch&&!held[i])for(int d=0;d<2;d++)dpin[d]-=cur[i].m*(vh[i][d]-vg0[d]);      /* impulse of gravity in the drift: not part of the momentum remainder */
-   }else for(int d=0;d<2;d++)xn[d]+=hf*vh[i][d];
+   }else for(int d=0;d<2;d++)xn[d]+=hf*(vh[i][d]+(gfs_vp_gd_on()&&i<gfs_vp_gd_n?gfs_vp_gd[i][d]:0));      /* GFS_VAR_GEN_DRIFT (test) */
    for(int d=0;d<2;d++){
     const double dq=xn[d]-cur[i].x[d];double q=xn[d];
     if(fabs(dq)>=.5*c->L[d]){ok=0;bad=i;why=1;}
@@ -677,6 +690,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
     for(int d=0;d<2;d++){const double dv=ws*slow[i][d]/m,dvh=ws*slow[i][5+d]/m;ke+=m*dvh*(vs[d]+.5*dv);vs[d]+=dv;}
     Ust[i]+=ws*(slow[i][2]+slow[i][3])-ke;Wst[i]+=ws*slow[i][4];defect+=ws*(slow[i][2]+slow[i][3]);
    }
+   if(hi[i]/bound[i]>worst){double*q=gfs_vp_worst_info;q[0]=i;q[1]=cur[i].x[0];q[2]=cur[i].x[1];q[3]=cur[i].V;q[4]=cur[i].m;q[5]=hi[i];q[6]=bound[i];q[7]=HELD(i);}
    worst=fmax(worst,hi[i]/bound[i]);
    if(k<N){
     pend[i]=.5*hf*fv;
@@ -965,7 +979,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       * with half the steps, as after a failed evaluation. */
      {static double rej=-1;if(rej<0){const char*e=getenv("GFS_VAR_BLOCK_REJECT");rej=e?atof(e):0;if(rej==1)rej=1/(2*c.cfl);}      /* a value > 1 = the threshold itself (test) */
       if(ok&&rej>1&&attempt<9&&gfs_vp_step_worst>rej){
-       static long nrej=0;if(nrej++<20||nrej%100==0)fprintf(stderr,"[BLOCK_REJECT] t=%.9g H=%.6g step/bound %.3f (rejected macro steps so far %ld)\n",gfs_rk4_context_time,H,gfs_vp_step_worst,nrej);
+       static long nrej=0;if(nrej++<20||nrej%100==0)fprintf(stderr,"[BLOCK_REJECT] t=%.9g H=%.6g step/bound %.3f (rejected macro steps so far %ld) cell %d id %lld at (%.6f,%.6f) V %.4e m %.4e own step %.4e bound %.4e held %d\n",gfs_rk4_context_time,H,gfs_vp_step_worst,nrej,(int)gfs_vp_worst_info[0],(long long)PINDX(p+(int)gfs_vp_worst_info[0]),gfs_vp_worst_info[1],gfs_vp_worst_info[2],gfs_vp_worst_info[3],gfs_vp_worst_info[4],gfs_vp_worst_info[5],gfs_vp_worst_info[6],(int)gfs_vp_worst_info[7]);
        ok=0;}}
      gfs_var_face_horizon(w,0);
      static int cont=-1;if(cont<0){const char*e=getenv("GFS_VAR_BLOCK_CONTINUE");cont=!(e&&!strcmp(e,"0"));}
@@ -989,8 +1003,9 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       audit[2]=audit[1];audit[2].energy=(double)en+audit[1].potential;
      }
      fs_carry=lazy;
-     if(ok&&cylinder)ok=gfs_vp_cylinder_boundary(s,w,out,gfs_rk4_context_time+H);
-     if(ok&&!lazy)ok=gfs_vp_whole_evaluate(w,out,rend,audit+2);
+     int stg=ok?0:1;                                                  /* v241: which stage rejected the step (print only) */
+     if(ok&&cylinder){ok=gfs_vp_cylinder_boundary(s,w,out,gfs_rk4_context_time+H);if(!ok)stg=2;}
+     if(ok&&!lazy){ok=gfs_vp_whole_evaluate(w,out,rend,audit+2);if(!ok)stg=3;}
      if(ok&&vp>0){
       extern double gfs_var_volume_projection(GfsVarPressureWorkspace*,GfsVarPressureState*,const double*,const unsigned char*,int);
       gfs_var_volume_projection(w,out,t0,prescribed,vp);
@@ -1007,7 +1022,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
       if(fs_s&&fs_r&&(!scalar||fs_dye)){memcpy(fs_s,out,(size_t)n*sizeof(*out));memcpy(fs_r,rend,(size_t)n*sizeof(*rend));fs_a=audit[2];fs_n=n;fs_w=w;fs_t=gfs_rk4_context_time+h;}
       {static long told=0;if((fs_used+fs_missed)>=told+1000){told=fs_used+fs_missed;fprintf(stderr,"[BLOCK_FSAL] start evaluations taken over %ld, repeated %ld\n",fs_used,fs_missed);}}
       break;}
-     fprintf(stderr,"[VAR_PRESSURE_RETRY] t=%.17g block step attempt=%d failures=%d,%d\n",gfs_rk4_context_time,attempt,audit[1].failure,audit[2].failure);
+     fprintf(stderr,"[VAR_PRESSURE_RETRY] t=%.17g block step attempt=%d failures=%d,%d stage=%d (1 ticks, 2 end boundary, 3 end evaluation) H=%.6g worst=%.3f\n",gfs_rk4_context_time,attempt,audit[1].failure,audit[2].failure,stg,H,gfs_vp_step_worst);
      if(scalar && !gfs_var_pressure_set_dye(w,dye_initial)){if(gfs_vp_dist_sim)MPI_Abort(MPI_COMM(s),99);break;}
      if(cylinder&&!gfs_vp_cylinder_boundary(s,w,b,gfs_rk4_context_time))break;
      if(!gfs_vp_whole_evaluate(w,b,r0,audit))break;

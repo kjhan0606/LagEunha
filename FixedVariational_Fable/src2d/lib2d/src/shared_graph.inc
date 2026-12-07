@@ -717,8 +717,45 @@ static int shared_full(SharedGraph*g){
  return 1;
 }
 /* res = b - diag u - (off-diagonal part) u, row-wise in parallel; same bits as the serial edge loop */
+/* GFS_VAR_CENTROID_FIT=lambda (2026-12-07, closure (D) of Docs/GENERATOR_VELOCITY_CLOSURE_2026-12-07.md; default 0 = off).
+ * The kinematic weight rates a minimise, besides the face term sum_f M_f (face speed - fluid speed)^2, the centroid term
+ *   sum_i omega_i | cdot_i(v, a) - v_i |^2 ,   cdot_i = g0_i + v_i + sum_f beta_if (a_i - a_j) ,
+ *   beta_if = A_f (c_f - c_i) / (2 d_f V_i) ,   g0_i = (centroid velocity of cell i from the generator motion alone) - v_i ,
+ *   omega_i = lambda 2 V_i diag_i   (diag_i = sum of the face stiffnesses M_f / 4 d_f^2 of the cell: same units as the face term).
+ * Normal equations (K + N^T omega N) a = t - N^T omega g0, solved by the same damped-Jacobi sweeps: the operator is added to
+ * shared_residual for the fit graph, its absolute row sum to the diagonal (the sweeps stay contractive). Local closure with
+ * the metric split only (K-stage heat is not used there). The reaction of g0 on the generators is in fraction.inc. */
+static const SharedGraph*vp_cen_g=NULL;static int vp_cen_have=0,vp_cen_cap=0;static long vp_cen_fcap=0;
+static double *vp_cen_cb=NULL;
+static double(*vp_cen_b)[2]=NULL,*vp_cen_w=NULL,(*vp_cen_g0)[2]=NULL,(*vp_cen_z)[2]=NULL;static const long*vp_cen_fo=NULL;static const GfsFvGeometry*vp_cen_geom=NULL;
+static double vp_cen_lambda(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_CENTROID_FIT");v=e?atof(e):0;if(!(v>0)||!isfinite(v))v=0;}return v;}
+/* z_i = omega_i (g_i + sum_f beta_if (u_i - u_j)) (u may be NULL: z = omega g) */
+static void vp_cen_forward(int n,const double*u,const double(*gv)[2],double(*z)[2]){
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++){const GfsFvGeometry*g=vp_cen_geom+i;double q0=gv?gv[i][0]:0,q1=gv?gv[i][1]:0;
+  if(u&&vp_cen_w[i]>0)for(int k=0;k<g->faces;k++){const long sl=vp_cen_fo[i]+k;const int j=g->face[k].j;if(vp_cen_b[sl][0]==0&&vp_cen_b[sl][1]==0)continue;
+   const double du=u[i]-u[j];q0+=vp_cen_b[sl][0]*du;q1+=vp_cen_b[sl][1]*du;}
+  z[i][0]=vp_cen_w[i]*q0;z[i][1]=vp_cen_w[i]*q1;}
+}
+/* out_i += sign * (N^T z)_i ; with absolute != 0: out_i += sum of |N_ri| z_r[0] (row-sum bound, z_r[0] = scalar) */
+static void vp_cen_adjoint(int n,const double(*z)[2],double sign,int absolute,double*out){
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int t=0;t<n;t++){double acc=0;
+  for(long q=vp_io[t];q<vp_io[t+1];q++){const long sl=vp_inc[q]>>2;const int role=(int)(vp_inc[q]&3),i=vp_own[sl];
+   const double b0=vp_cen_b[sl][0],b1=vp_cen_b[sl][1];if(b0==0&&b1==0)continue;
+   if(absolute){const double nb=hypot(b0,b1);if(role&1)acc+=nb*z[t][0];if(role&2)acc+=nb*z[i][0];}
+   else{if(role&1)acc+=b0*z[t][0]+b1*z[t][1];if(role&2)acc-=b0*z[i][0]+b1*z[i][1];}}
+  out[t]+=sign*acc;}
+}
 static void shared_residual(const SharedGraph*g,const double*b,const double*u,double*res){
  const int n=g->n;
+ if(g==vp_cen_g){      /* fit graph with the centroid term: res = b - K u - N^T omega N u */
+  vp_cen_forward(n,u,NULL,vp_cen_z);
+  #pragma omp parallel for schedule(static) if(n>vp_par_min())
+  for(int i=0;i<n;i++){double r=b[i]-(g->diag[i]-vp_cen_cb[i])*u[i];for(int k=g->frow[i];k<g->frow[i+1];k++)r-=g->fmat[k]*u[g->fcol[k]];res[i]=r;}
+  /* g->diag was raised by the row-sum bound vp_cen_cb of N^T omega N (block solve); K's own diagonal is diag - cb */
+  vp_cen_adjoint(n,vp_cen_z,-1.,0,res);
+  return;}
  #pragma omp parallel for schedule(static) if(n>vp_par_min())
  for(int i=0;i<n;i++){
   double r=b[i]-g->diag[i]*u[i];
@@ -1133,7 +1170,7 @@ static int shared_constrained(GfsVarPressureWorkspace*w,SharedGraph*g,GfsVarPres
    for(int i=0;i<n;i++){ly+=g->load[i]*y[i];hs+=heat[i];sc+=fabs(g->load[i]*y[i]);}
    if(vp_heat_exact()&&hs-(xheat-cheat)>0&&fabsl(ly-hs)<=1e-6L*fmaxl(sc,1e-300L)){   /* GFS_VAR_HEAT_EXACT: heat = slip work l.y exactly */
     const long double f=(ly-(xheat-cheat))/(hs-(xheat-cheat));for(int i=0;i<n;i++)heat[i]=(double)(heat[i]*f);hs=ly;}
-   if(fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)&&!vp_volume_graph()){fprintf(stderr,"[weight local] heat identity defect %Lg of %Lg\n",ly-hs,sc);return 0;}}
+   if(fabsl(ly-hs)>1e-9L*fmaxl(sc,1e-300L)&&!vp_volume_graph()&&!vp_cen_g){fprintf(stderr,"[weight local] heat identity defect %Lg of %Lg\n",ly-hs,sc);return 0;}}      /* centroid fit: the K-stage heat is not used (metric split) */
   for(int i=0;i<n;i++){
    g->rate[i]=g->kin[i]+y[i];
    if(g->rate[i]<g->lower[i]||g->rate[i]>g->upper[i]){fprintf(stderr,"[weight local] bound active at cell %d (not supported)\n",i);return 0;}
@@ -1259,11 +1296,59 @@ static void contact_predict_support(GfsVarPressureWorkspace *w,
     free(endpoint);
 }
 
+static int vp_cen_setup(GfsVarPressureWorkspace*w,const GfsVarPressureState*s,SharedGraph*g){
+ const int n=g->n;vp_cen_g=NULL;vp_cen_have=0;
+ if(!(vp_cen_lambda()>0)||!vp_weight_local()||vp_metric_split()<2||vp_halo_sync||n!=w->c.n)return 1;
+ if(!(vp_inc_ok&&vp_inc_n==n&&vp_inc_geom==w->mesh.geometry)){static int told=0;if(!told++)fprintf(stderr,"[centroid fit] needs the incidence lists (mesh above GFS_VAR_PAR_MIN cells): not applied\n");return 1;}
+ const long T=vp_fo[n];
+ if(vp_cen_cap<n){free(vp_cen_w);free(vp_cen_g0);free(vp_cen_z);free(vp_cen_cb);vp_cen_w=malloc((size_t)n*sizeof(double));vp_cen_cb=malloc((size_t)n*sizeof(double));
+  vp_cen_g0=malloc((size_t)n*sizeof(*vp_cen_g0));vp_cen_z=malloc((size_t)n*sizeof(*vp_cen_z));vp_cen_cap=vp_cen_w&&vp_cen_g0&&vp_cen_z&&vp_cen_cb?n:0;if(!vp_cen_cap)return 0;}
+ if(vp_cen_fcap<T+1){free(vp_cen_b);vp_cen_b=malloc((size_t)(T+1)*sizeof(*vp_cen_b));vp_cen_fcap=vp_cen_b?T+1:0;if(!vp_cen_fcap)return 0;}
+ vp_cen_fo=vp_fo;vp_cen_geom=w->mesh.geometry;const double lam=vp_cen_lambda();
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++){
+  const GfsFvGeometry*gm=w->mesh.geometry+i;const double V=gm->V;int ext=0;double M[2]={0,0},Vd=0,sig[2]={0,0},rho=0;
+  for(int k=0;k<gm->faces;k++){
+   const GfsFvNativeFace*f=gm->face+k;const int j=f->j;const long sl=vp_fo[i]+k;vp_cen_b[sl][0]=vp_cen_b[sl][1]=0;
+   if(j<0)continue;if(j>=n){ext=1;continue;}
+   double vj[2];for(int d=0;d<2;d++)vj[d]=vp_sign(f->mirror,d)*s[j].v[d];
+   for(int m=0;m<f->count;m++){const GfsFvPoint*P=gm->point+f->point+m;const double*x=P->x;
+    const double gen=P->weight*((x[0]*s[i].v[0]+x[1]*s[i].v[1])+((f->r[0]-x[0])*vj[0]+(f->r[1]-x[1])*vj[1]))/f->distance;
+    Vd+=gen;M[0]+=x[0]*gen;M[1]+=x[1]*gen;}
+   if(!f->mirror&&j!=i&&V>0){for(int d=0;d<2;d++){vp_cen_b[sl][d]=f->area*(f->centroid[d]-gm->centroid[d])/(2*f->distance*V);sig[d]+=vp_cen_b[sl][d];}rho+=hypot(vp_cen_b[sl][0],vp_cen_b[sl][1]);}
+  }
+  if(ext||!(V>0)){vp_cen_w[i]=0;vp_cen_g0[i][0]=vp_cen_g0[i][1]=0;for(int k=0;k<gm->faces;k++){vp_cen_b[vp_fo[i]+k][0]=vp_cen_b[vp_fo[i]+k][1]=0;}vp_cen_z[i][0]=0;continue;}
+  vp_cen_w[i]=lam*2*V*g->diag[i];
+  for(int d=0;d<2;d++)vp_cen_g0[i][d]=(M[d]-gm->centroid[d]*Vd)/V-s[i].v[d];
+  vp_cen_z[i][0]=vp_cen_w[i]*(hypot(sig[0],sig[1])+rho);      /* omega_r rho_r for the row-sum bound */
+  vp_cen_z[i][1]=hypot(sig[0],sig[1]);
+ }
+ /* row-sum bound of N^T omega N on the diagonal: cb_i = omega_i sigma_i rho_i + sum over faces pointing at i of |beta| omega_r rho_r */
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++)vp_cen_cb[i]=vp_cen_z[i][0]*vp_cen_z[i][1];
+ {double(*zz)[2]=vp_cen_z;      /* incoming faces only (role 2): the own-face part of the adjoint is the sigma term above */
+  #pragma omp parallel for schedule(static) if(n>vp_par_min())
+  for(int t=0;t<n;t++){double acc=0;for(long q=vp_io[t];q<vp_io[t+1];q++){if(!(vp_inc[q]&2))continue;const long sl=vp_inc[q]>>2;const int i=vp_own[sl];acc+=hypot(vp_cen_b[sl][0],vp_cen_b[sl][1])*zz[i][0];}
+   vp_cen_cb[t]+=acc;}}
+ /* right-hand side t2 = -N^T omega g0 on trace and drive (the slip load drive - trace is unchanged); raised diagonal */
+ vp_cen_forward(n,NULL,(const double(*)[2])vp_cen_g0,vp_cen_z);
+ vp_cen_adjoint(n,(const double(*)[2])vp_cen_z,-1.,0,g->trace);
+ vp_cen_adjoint(n,(const double(*)[2])vp_cen_z,-1.,0,g->drive);
+ #pragma omp parallel for schedule(static) if(n>vp_par_min())
+ for(int i=0;i<n;i++)g->diag[i]+=vp_cen_cb[i];
+ vp_cen_g=g;vp_cen_have=1;
+ {static long calls=0;if(calls++%2000==0){double sw=0,sg=0;for(int i=0;i<n;i++){sw+=vp_cen_w[i]>0;sg+=vp_cen_g0[i][0]*vp_cen_g0[i][0]+vp_cen_g0[i][1]*vp_cen_g0[i][1];}
+   fprintf(stderr,"[centroid fit] lambda %.3g, cells %d of %d, rms |cdot_gen - v| %.4e\n",lam,(int)sw,n,sqrt(sg/fmax(sw,1)));}}
+ return 1;
+}
 static int pressure_network(GfsVarPressureWorkspace *w,GfsVarPressureState *s,FaceShapeCell *c,
                             SharedGraph *g,GfsVarPressureAudit *a,double *deposition,int *solves){
     shared_metric_pass=vp_metric_split()==1?1:0;
     const int made=shared_make(w,s,c,g);shared_metric_pass=0;
-    if(!made||!shared_constrained(w,g,a,solves)){fprintf(stderr,"[free pressure graph failed]\n");return 0;}
+    if(made&&!vp_cen_setup(w,s,g)){fprintf(stderr,"[centroid fit] allocation failed\n");return 0;}
+    const int solved=made&&shared_constrained(w,g,a,solves);
+    vp_cen_g=NULL;      /* the operator belongs to the fit graph of this evaluation only */
+    if(!solved){fprintf(stderr,"[free pressure graph failed]\n");return 0;}
     const int recorded=w->cut_count;
     if(vp_metric_split()&&vp_weight_local()){
         /* Metric split with the local closure (2026-11-29). g holds the fit metric K: kin = B_K trace and
