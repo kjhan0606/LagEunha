@@ -217,6 +217,79 @@ static int cyl_material_events(SimParameters*s,double t){
  if(added||removed)fprintf(stderr,"[CYLINDER_MATERIAL_EVENT] t=%.17g before=%d after=%d added=%d removed=%d mass_exchange=%.17g energy_exchange=%.17g\n",t,old,k,added,removed,cyl_material_exchange[0],cyl_material_exchange[3]);
  cyl_material_sites_clear();return added||removed;
 }
+/* GFS_VAR_MERGE=f (2026-12-07, default 0 = off; test requested by the user for the Re 20 cylinder): after an accepted
+ * step generators closer than f sqrt(min(V_i,V_j)) become ONE generator (a whole group of mutually close generators
+ * in the same step): mass and momentum are the sums, the position is the centre of mass, the thermal energy is the
+ * sum plus the kinetic energy of the relative motion (total energy exact, entropy not lowered). Position and weight
+ * are those that keep the faces towards the neighbours where they are (least squares over the outer faces of the
+ * replaced cells, closed form, three numbers: library gfs_var_merge_weight, geometry of the state before the merge). The heavier one keeps
+ * its id. */
+extern int gfs_material_cylinder_merge_begin(SimParameters*,double);
+extern int gfs_material_cylinder_merge_weight(int,const int*,const double[2],double[6]);
+extern void gfs_material_cylinder_merge_end(void);
+static double cyl_material_merge_f(void){static double f=-1;if(f<0){const char*e=getenv("GFS_VAR_MERGE");f=e?atof(e):0;if(!(f>0))f=0;}return f;}
+static int cyl_material_merge(SimParameters*s,double t){
+ const double f=cyl_material_merge_f();if(!(f>0)||!cyl_material_variational())return 0;
+ if(NID(s)>1)cyl_material_fail(s,"GFS_VAR_MERGE on one rank only");
+ treevorostressrk4particletype*p=(void*)VORORK4_TBP(s);const int n=VORO_NP(s);const double h=cyl_material_h,gamma=GAS_GAMMA(s);
+ const int nx=(int)ceil(SIMBOX(s).x.max/h)+1,ny=(int)ceil(SIMBOX(s).y.max/h)+1;
+ int*head=malloc((size_t)nx*ny*sizeof(int)),*next=malloc((size_t)n*sizeof(int)),*gnext=malloc((size_t)n*sizeof(int)),*tail=malloc((size_t)n*sizeof(int));
+ char*dead=calloc((size_t)n,1);
+ if(!head||!next||!gnext||!tail||!dead)cyl_material_fail(s,"merge allocation");
+ for(int c=0;c<nx*ny;c++)head[c]=-1;
+ #define CYL_BIN(v,m) ((v)<0?0:(v)>=(m)?(m)-1:(v))
+ for(int i=0;i<n;i++){const int bx=CYL_BIN((int)(p[i].x/h),nx),by=CYL_BIN((int)(p[i].y/h),ny);next[i]=head[by*nx+bx];head[by*nx+bx]=i;gnext[i]=-1;tail[i]=i;}
+ int merged=0,have=0;
+ for(int i=0;i<n;i++){
+  if(dead[i]==1)continue;
+  for(;;){      /* a whole group of close generators becomes one */
+  const int bx=CYL_BIN((int)(p[i].x/h),nx),by=CYL_BIN((int)(p[i].y/h),ny);int best=-1;double bd=0;
+  for(int cy=by>0?by-1:0;cy<=by+1&&cy<ny;cy++)for(int cx=bx>0?bx-1:0;cx<=bx+1&&cx<nx;cx++)
+   for(int j=head[cy*nx+cx];j>=0;j=next[j]){
+    if(j==i||dead[j]==1)continue;      /* 1: removed in this step */
+    const double dx=p[j].x-p[i].x,dy=p[j].y-p[i].y,d2=dx*dx+dy*dy,V=fmin(p[i].weight_thermal.V,p[j].weight_thermal.V);
+    if(d2<f*f*V&&(best<0||d2<bd)){best=j;bd=d2;}
+   }
+  if(best<0)break;
+  /* the geometry of the unmerged state, once, before the first merger of this step changes a generator */
+  if(!have){if(!gfs_material_cylinder_merge_begin(s,t))cyl_material_fail(s,"merge geometry");have=1;}
+  const int j=best;const treevorostressrk4particletype a=p[i],b=p[j];const double m=a.mass+b.mass;
+  const double vx=(a.mass*a.vx+b.mass*b.vx)/m,vy=(a.mass*a.vy+b.mass*b.vy)/m;
+  const double U=a.weight_thermal.U+b.weight_thermal.U+.5*a.mass*b.mass/m*((a.vx-b.vx)*(a.vx-b.vx)+(a.vy-b.vy)*(a.vy-b.vy));
+  fprintf(stderr,"[CYLINDER_MERGE] t=%.9g ids %llu %llu at (%.6f,%.6f) d/h %.3e masses %.4e %.4e W %.4e %.4e heat %.3e\n",t,(unsigned long long)PINDX(&a),(unsigned long long)PINDX(&b),a.x,a.y,sqrt(bd)/h,a.mass,b.mass,a.weight.W,b.weight.W,U-a.weight_thermal.U-b.weight_thermal.U);
+  cyl_material_set(p+i,(a.mass*a.x+b.mass*b.x)/m,(a.mass*a.y+b.mass*b.y)/m,vx,vy,m,U,a.weight_thermal.V+b.weight_thermal.V,
+    fmax(a.weight.W,b.weight.W),a.mass>=b.mass?PINDX(&a):PINDX(&b),gamma);
+  gnext[tail[i]]=j;tail[i]=tail[j];dead[j]=1;dead[i]=2;merged++;
+  }
+ }
+ #undef CYL_BIN
+ if(merged){
+  int*cell=malloc((size_t)n*sizeof(int));if(!cell)cyl_material_fail(s,"merge allocation");
+  double worst=0,worst3=0;int groups=0,kept=0;
+  for(int i=0;i<n;i++){
+   if(dead[i]!=2)continue;
+   int m=0;for(int q=i;q>=0;q=gnext[q])cell[m++]=q;
+   const double c[2]={p[i].x,p[i].y};double out[6];
+   if(!gfs_material_cylinder_merge_weight(m,cell,c,out))cyl_material_fail(s,"merge weight");
+   fprintf(stderr,"[CYLINDER_MERGE] id %llu: %d cells, W %.6e (largest of the group %.6e), rms face displacement %.3e h; position free: %.3e h with a shift of %.3e h\n",
+     (unsigned long long)PINDX(p+i),m,out[0],p[i].weight.W,out[1]/h,out[5]/h,hypot(out[2]-c[0],out[3]-c[1])/h);
+   /* position and weight together (three numbers, v240); the weight alone when the position would move further
+    * than the merging distance */
+   {const double sh=hypot(out[2]-c[0],out[3]-c[1]);int inside=!(out[2]>=0&&out[2]<SIMBOX(s).x.max&&out[3]>=0&&out[3]<SIMBOX(s).y.max);
+#ifdef GFS_MATERIAL_FIXED_SOLID
+    {int ff;double fn[2];if(!inside&&!gfs_fixed_cylinder_outside_box(out[2],out[3])&&!(gfs_fixed_cylinder_gap(out[2],out[3],&ff,fn)>=0))inside=1;}      /* the fitted position is in the solid */
+#endif
+    if(!inside&&sh<=f*sqrt(p[i].weight_thermal.V)&&isfinite(out[4])){p[i].x=out[2];p[i].y=out[3];p[i].weight.W=out[4];if(out[5]>worst3)worst3=out[5];}
+    else{p[i].weight.W=out[0];kept++;if(out[1]>worst3)worst3=out[1];}}
+   p[i].weight.pi=0;groups++;
+   if(out[1]>worst)worst=out[1];
+  }
+  free(cell);gfs_material_cylinder_merge_end();
+  int k=0;for(int i=0;i<n;i++){if(dead[i]==1)continue;if(k!=i)p[k]=p[i];k++;}
+  VORO_NP(s)=VORO_TNP(s)=k;cyl_material_sites_clear();
+  static long total=0;total+=merged;fprintf(stderr,"[CYLINDER_MERGE] t=%.9g merged %d generators into %d (total %ld), cells %d -> %d, largest rms face displacement %.3e h (weight alone: %.3e h; position kept in %d groups)\n",t,merged,groups,total,n,k,worst3/h,worst/h,kept);}
+ free(head);free(next);free(gnext);free(tail);free(dead);return merged;
+}
 static int cyl_material_checksum(const char*path,uint64_t*out){
  FILE*f=fopen(path,"rb");if(!f)return 0;uint64_t h=UINT64_C(14695981039346656037);unsigned char b[4096];size_t n;
  while((n=fread(b,1,sizeof(b),f)))for(size_t i=0;i<n;i++){h^=b[i];h*=UINT64_C(1099511628211);}
@@ -315,7 +388,8 @@ static int cyl_material_run(SimParameters*s,int step){
      searchCellRk4Neighbors2D,findCellRk4BP2D,cyl_evolBP,mkLinkedList2D_oExam,cyl_postStage);
   if(!(dt>0)||dt>ceiling*(1+8*DBL_EPSILON))cyl_material_fail(s,"invalid accepted duration");
   t+=dt;step++;
-  if(cyl_material_events(s,t)&&!gfs_material_cylinder_refresh(s,t))cyl_material_fail(s,"handoff geometry");
+  {const int mg=cyl_material_merge(s,t),ev=cyl_material_events(s,t);
+   if((mg||ev)&&!gfs_material_cylinder_refresh(s,t))cyl_material_fail(s,"handoff geometry");}
   double e=cyl_material_energy(s)-initial_energy-cyl_material_exchange[3]-cyl_material_work;
   fprintf(stderr,"[CYLINDER_MATERIAL_ACCEPT] t=%.17g dt=%.17g cells=%td energy_error=%.17g image_wall_work=%.17g contact_ke=%.17g ledger_residual=%.17g\n",t,(double)dt,VORO_NP(s),e,cyl_material_wall,cyl_material_repair,e-cyl_material_repair);
   /* K-primary variational SSPRK2 has a measured finite-step truncation

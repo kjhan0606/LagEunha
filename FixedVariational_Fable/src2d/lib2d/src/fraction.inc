@@ -215,3 +215,56 @@ int gfs_var_material_rate(const GfsVarPressureWorkspace*w,double*out){
  if(vp_material_slip()&&vp_slipflux&&vp_slipflux_n>=w->c.n)for(int i=0;i<w->c.n;i++)out[i]+=vp_slipflux[i];
  return 1;
 }
+
+/* Merging generators (GFS_VAR_MERGE, v239): one generator at c replaces the cells cell[0..m-1] of the last
+ * evaluation. A point x of an outer face (towards a neighbour k that is not in the group) satisfies
+ * |x - o|^2 - W_o = |x - k|^2 - W_k for its owner o; the face stays where it is when the new generator has the
+ * same power there, |x - c|^2 - W = |x - o|^2 - W_o. The weight is the least-squares solution over the outer
+ * face centroids, each displacement g/(2 d) weighted with the face area:
+ *     W = sum_f a_f (|x_f - c|^2 - pi_f) / sum_f a_f,   pi_f = |x_f - o|^2 - W_o,   a_f = A_f / (4 d_f^2).
+ * out[0] = W, out[1] = rms displacement of the outer faces (area weighted). Diagnostic: the same fit with the
+ * position free (three numbers, linear): out[2..3] = position, out[4] = weight, out[5] = rms displacement.
+ * Wall and box faces (j < 0) do not depend on the weights and are left out. Returns the number of faces used. */
+int gfs_var_merge_weight(const GfsVarPressureWorkspace*w,const GfsVarPressureState*s,int m,const int*cell,const double c[2],double out[6]){
+ if(!w||!s||m<1)return 0;
+ const int n=w->c.n;long double sa=0,sb=0,N[3][3]={{0}},R[3]={0};int used=0;
+ for(int pass=0;pass<2;pass++){
+  long double e1=0,e3=0,ar=0;double c3[2]={0,0},q3=0,W1=0;
+  if(pass){
+   if(!(sa>0))return 0;
+   W1=(double)(sb/sa);out[0]=W1;
+   long double M[3][4];for(int a=0;a<3;a++){for(int b=0;b<3;b++)M[a][b]=N[a][b];M[a][3]=R[a];}
+   int okk=1;
+   for(int a=0;a<3&&okk;a++){int pv=a;for(int b=a+1;b<3;b++)if(fabsl(M[b][a])>fabsl(M[pv][a]))pv=b;
+    if(!(fabsl(M[pv][a])>1e-300L)){okk=0;break;}
+    if(pv!=a)for(int b=0;b<4;b++){long double x=M[a][b];M[a][b]=M[pv][b];M[pv][b]=x;}
+    for(int b=0;b<3;b++)if(b!=a){long double fct=M[b][a]/M[a][a];for(int d=a;d<4;d++)M[b][d]-=fct*M[a][d];}}
+   if(okk){c3[0]=(double)(M[0][3]/M[0][0]);c3[1]=(double)(M[1][3]/M[1][1]);q3=(double)(M[2][3]/M[2][2]);}
+   if(!okk||!isfinite(c3[0])||!isfinite(c3[1])||!isfinite(q3)){c3[0]=c3[1]=0;q3=-W1;}      /* no three-number solution: the weight alone */
+   out[2]=c[0]+c3[0];out[3]=c[1]+c3[1];out[4]=c3[0]*c3[0]+c3[1]*c3[1]-q3;
+  }
+  for(int a=0;a<m;a++){
+   const int i=cell[a];if(i<0||i>=n)return 0;
+   const GfsFvGeometry*g=w->mesh.geometry+i;
+   for(int k=0;k<g->faces;k++){
+    const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j<0||!(f->area>0)||!(f->distance>0))continue;
+    int in=0;for(int b=0;b<m;b++)if(cell[b]==j&&!f->mirror){in=1;break;}
+    if(in)continue;
+    const double x[2]={s[i].x[0]+f->centroid[0]-c[0],s[i].x[1]+f->centroid[1]-c[1]};      /* relative to c */
+    const double pi=f->centroid[0]*f->centroid[0]+f->centroid[1]*f->centroid[1]-s[i].W,x2=x[0]*x[0]+x[1]*x[1];
+    const double af=f->area/(4*f->distance*f->distance);
+    if(!pass){
+     sa+=af;sb+=af*(x2-pi);used++;
+     /* g = x2 - 2 x.c' + q - pi, unknowns (c'_x, c'_y, q) */
+     const double row[3]={-2*x[0],-2*x[1],1},rhs=pi-x2;
+     for(int u=0;u<3;u++){for(int v=0;v<3;v++)N[u][v]+=af*row[u]*row[v];R[u]+=af*row[u]*rhs;}
+    }else{
+     const double g1=x2-W1-pi,g3=x2-2*(x[0]*c3[0]+x[1]*c3[1])+q3-pi;
+     e1+=af*g1*g1;e3+=af*g3*g3;ar+=f->area;
+    }
+   }
+  }
+  if(pass){out[1]=ar>0?(double)sqrtl(e1/ar):0;out[5]=ar>0?(double)sqrtl(e3/ar):0;}
+ }
+ return used;
+}

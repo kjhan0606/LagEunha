@@ -109,3 +109,35 @@ static int gfs_vp_cylinder_refresh(SimParameters*s,double t){
  if(projection>1e-8&&!gfs_material_cylinder_handoff)ok=0;
  gfs_var_pressure_destroy(w);free(a);free(r);return ok;
 }
+
+/* GFS_VAR_MERGE (Cylinder/material_boundary.inc): geometry of the present (unmerged) state, kept until
+ * gfs_material_cylinder_merge_end; gfs_material_cylinder_merge_weight returns the weight of one generator at c
+ * that keeps the outer faces of the cells cell[0..m-1] (library gfs_var_merge_weight). */
+extern int gfs_var_merge_weight(const GfsVarPressureWorkspace*,const GfsVarPressureState*,int,const int*,const double[2],double[6]);
+static GfsVarPressureWorkspace*gfs_vp_merge_w;static GfsVarPressureState*gfs_vp_merge_a;
+void gfs_material_cylinder_merge_end(void){
+ if(gfs_vp_merge_w)gfs_var_pressure_destroy(gfs_vp_merge_w);free(gfs_vp_merge_a);gfs_vp_merge_w=NULL;gfs_vp_merge_a=NULL;
+}
+int gfs_material_cylinder_merge_begin(SimParameters*s,double t){
+ gfs_material_cylinder_merge_end();
+ if(NID(s)!=1)return 0;
+ int n=VORO_NP(s);double gamma=GAS_GAMMA(s);
+ const char*frozen=getenv("GFS_VAR_PRESSURE_FROZEN");int dynamic=!(frozen&&!strcmp(frozen,"1"));
+ GfsVarPressureConfig c={.n=n,.bc={2,0},.dynamic=dynamic,.L={SIMBOX(s).x.max,SIMBOX(s).y.max},
+  .gamma=gamma,.kappa=.4,.power=.2,.pref=2.5,.pair_limit=.9,.cfl=.2};
+ GfsVarPressureWorkspace*w=gfs_var_pressure_create(&c);GfsVarPressureState*a=calloc(n,sizeof(*a));
+ GfsVarPressureRate*r=calloc(n,sizeof(*r));GfsVarPressureAudit audit={0};
+ treevorostressrk4particletype*p=(void*)VORORK4_TBP(s);int ok=w&&a&&r;
+ if(ok)for(int i=0;i<n;i++){
+  double m=p[i].mass,V=p[i].weight_thermal.V,U=p[i].weight_thermal.U,P=(gamma-1)*U/V;
+  a[i]=(GfsVarPressureState){{p[i].x,p[i].y},{p[i].vx,p[i].vy},m,P*pow(V/m,gamma),p[i].weight.W,V,U,P};
+ }
+ {const char*coord=getenv("LAG_VAR_EXTENSIVE_ENERGY");if(ok&&coord&&!strcmp(coord,"1"))ok=gfs_var_set_extensive(w,1);}
+ if(ok)ok=gfs_vp_cylinder_boundary(s,w,a,t)&&gfs_var_pressure_evaluate(w,a,r,&audit);
+ free(r);
+ if(!ok){if(w)gfs_var_pressure_destroy(w);free(a);return 0;}
+ gfs_vp_merge_w=w;gfs_vp_merge_a=a;return 1;
+}
+int gfs_material_cylinder_merge_weight(int m,const int*cell,const double c[2],double out[6]){
+ return gfs_vp_merge_w?gfs_var_merge_weight(gfs_vp_merge_w,gfs_vp_merge_a,m,cell,c,out):0;
+}

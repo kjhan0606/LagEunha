@@ -9,6 +9,7 @@ archived env json + toolchain runtime paths + LD_PRELOAD of the operator library
            [--exe EXE] [--lib LIB] [--cores 24-31] [--dump-dt X] [--set KEY=VAL ...]
 """
 import argparse, json, os, shutil, struct, subprocess, sys
+import threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,6 +22,45 @@ def stamp(path):
     with open(path, 'rb') as f:
         f.seek(-52, 2)
         return struct.unpack('<d', f.read(8))[0]
+
+
+def physical(cpus):
+    """One logical CPU per physical core, in the order given."""
+    seen, keep = set(), []
+    for c in cpus:
+        try:
+            sib = Path(f'/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list').read_text().strip()
+        except OSError:
+            sib = str(c)
+        if sib not in seen:
+            seen.add(sib); keep.append(c)
+    return keep
+
+
+def pin_threads(proc, cpus, out):
+    """Pin the threads of the run one per physical core: the process id (nice -> taskset -> native.exe exec in place) is the
+    main thread; the other threads follow in order of creation. Threads beyond the number of cores keep the whole mask.
+    Repeats while the run lives, because the worker teams are created at the first parallel regions."""
+    cores, done, start = physical(cpus), {}, time.time()
+    while proc.poll() is None:
+        try:
+            tids = sorted(int(x) for x in os.listdir(f'/proc/{proc.pid}/task'))
+        except OSError:
+            break
+        order = [proc.pid] + [x for x in tids if x != proc.pid]
+        changed = False
+        for k, tid in enumerate(order):
+            want = cores[k] if k < len(cores) else None
+            if done.get(tid, -1) == want or want is None:
+                continue
+            try:
+                os.sched_setaffinity(tid, {want}); done[tid] = want; changed = True
+            except OSError:
+                pass
+        if changed:
+            (out/'pin.json').write_text(json.dumps(dict(pid=proc.pid, cores=cores, threads=len(order),
+                                                        pinned={str(k): v for k, v in done.items()}), indent=1)+'\n')
+        time.sleep(1 if time.time()-start < 120 else 20)
 
 
 def main():
@@ -36,6 +76,10 @@ def main():
     p.add_argument('--bind', default='false', help="OMP_PROC_BIND; default 'false': threads float inside the taskset mask. "
                    "Do not use close/spread: native.exe loads libgomp and libiomp5; libgomp pins the initial thread to one "
                    "place and libiomp5 (KMP_AFFINITY=disabled) workers inherit that single core")
+    p.add_argument('--pin', default='1', help="1 (default): the launcher pins every thread of the run to its own physical core of "
+                   "--cores (one logical CPU per core; main thread first, workers in order of creation), because the two OpenMP "
+                   "runtimes of native.exe cannot bind themselves (see --bind) and floating threads share cores. 0: threads float. "
+                   "Not applied with --ranks > 1.")
     p.add_argument('--dump-dt')
     p.add_argument('--nice', type=int, default=5)
     p.add_argument('--ranks', type=int, default=1, help='MPI ranks (mpirun -np); OMP_NUM_THREADS is then threads per rank')
@@ -97,7 +141,10 @@ def main():
     cmd = ['nice', '-n', str(a.nice), 'taskset', '-c', a.cores, *mpi, str(a.exe.resolve(strict=True)), 'params.dat', str(index)]
     (out/'launch.json').write_text(json.dumps(dict(cmd=cmd, ic=str(a.ic), t0=t0, tstop=a.tstop), indent=2)+'\n')
     with (out/'log').open('x') as log:
-        rc = subprocess.run(cmd, cwd=out, env=env, stdout=log, stderr=log).returncode
+        proc = subprocess.Popen(cmd, cwd=out, env=env, stdout=log, stderr=log)
+        if a.pin == '1' and a.ranks == 1:
+            threading.Thread(target=pin_threads, args=(proc, cpus, out), daemon=True).start()
+        rc = proc.wait()
     final = max(out.glob(f'{prefix}.*.dat'), key=stamp)
     print(json.dumps(dict(rc=rc, t0=t0, end=stamp(final), output=str(final))))
     sys.exit(rc)

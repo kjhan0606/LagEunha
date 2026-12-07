@@ -80,6 +80,12 @@ echo "[build2d] operator -> $OUT/libpressure_variational.so"
 for f in libexam.a libcyl.a libkh.a diffusion_runtime.o; do cp -f $BOUNDED/$f $OUT/$f; done
 INC=(-I$C/Exam/NativeU64 -I$C/Exam -I$C -I$C/Voro -I$C/RkS -I$C/Cosmos -I$C/Timer -I$C/MpiAux
      -I$C/Colorize -I$C/OST -I$C/Exam/KH -I/home/kjhan/local/include)
+if [ "${BUILD_CYL:-0}" = 1 ]; then   # cylinder driver from this tree (default: the prebuilt libcyl.a, same source without GFS_VAR_MERGE)
+  echo "[build2d] host cylinder.o"
+  ( cd "$C" && mpiicx "${HOSTMAP[@]}" -g -O2 -fno-strict-aliasing -qopenmp -DINTEL -DXYZDBL -DGOTPM -DUSE_CUDA -DGFS_WEIGHT_DYNAMICS \
+      -DGFS_FIXEDPOLY_SIDES=1024 -DGFS_MATERIAL_FIXED_SOLID -DGFS_VARIATIONAL_PRESSURE -DGFS_MATERIAL_SEARCH_EXTENT "${INC[@]}" \
+      -I$C/Exam/Cylinder -c $H/Cylinder/cylinder.c -o $OUT/cylinder.o && ar r $OUT/libcyl.a $OUT/cylinder.o ) > $OUT/compile_cyl.log 2>&1
+fi
 echo "[build2d] host exam.o"
 ( cd "$C" && mpiicx -DGFS_MATERIAL_PHYSICAL_DIFFUSION "${HOSTMAP[@]}" -g -O2 -fno-strict-aliasing -qopenmp \
     -DINTEL -DXYZDBL -DGOTPM -DUSE_CUDA -DGFS_WEIGHT_DYNAMICS -DGFS_FIXEDPOLY_SIDES=1024 \
