@@ -200,6 +200,16 @@ static void sn_BK(const SharedGraph*g,int sweeps,const double*b,double*u,double*
   #pragma omp parallel for schedule(static) if(n>vp_par_min())
   for(int i=0;i<n;i++)u[i]+=.5*x[i];}
 }
+/* GFS_VAR_PAIR_SPRING=f (2026-12-07, user: "a repulsive force from the distance of two generators"; default 0 = off).
+ * Two generators that share a face and are closer than r0 = f sqrt(V_ij) (V_ij = mean volume of the two cells) repel
+ * each other with the linear spring F = k (r0 - d) along their line, k = gamma P_ij V_ij / r0^2 = gamma P_ij / f^2 in 2D
+ * (energy 1/2 gamma P V at d = 0; frequency sqrt(2 k / m) ~ c / (f h), inside the step limit through vp_ps_om2).
+ * A wall face (reflecting wall, fixed solid facet) is the pair of the generator with its own mirror image (distance
+ * 2 x gap): the same rule keeps generators off walls. The work of the force is exchanged with the heat of the two cells
+ * (half each): d changes only through the generator velocities, so what an approach stores is what the separation
+ * returns (reversible up to the change of k), and the total energy is exact. No force with exterior samples. */
+static double*vp_ps_om2=NULL;static int vp_ps_cap=0,vp_ps_n=0;
+static double vp_pair_spring(void){static double v=-1;if(v<0){const char*e=getenv("GFS_VAR_PAIR_SPRING");v=e?atof(e):0;if(!(v>0)||!isfinite(v))v=0;}return v;}
 static double (*vp_gdrift)[2]=NULL;static int vp_gdrift_cap=0,vp_gdrift_n=0;static const GfsVarPressureWorkspace*vp_gdrift_w=NULL;
 /* correction of the generator velocity of the first cap cells from the last evaluation of workspace w (0 if none) */
 int gfs_var_generator_drift(const GfsVarPressureWorkspace*w,int cap,double(*out)[2]){
@@ -425,6 +435,31 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
       }
       free(fn);free(fs);
      }}
+    vp_ps_n=0;
+    if(vp_pair_spring()>0){
+     const double fr=vp_pair_spring(),gam=w->c.gamma;long nact=0;double dmin=1e300;
+     if(vp_ps_cap<n){free(vp_ps_om2);vp_ps_om2=malloc((size_t)n*sizeof(double));vp_ps_cap=vp_ps_om2?n:0;}
+     if(!vp_ps_om2)goto done;
+     #pragma omp parallel for schedule(static) reduction(+:nact) reduction(min:dmin) if(n>vp_par_min())
+     for(int i=0;i<n;i++){
+      const GfsFvGeometry*g=w->mesh.geometry+i;double F0=0,F1=0,ht=0,om2=0;
+      for(int k=0;k<g->faces;k++){
+       const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j>=n)continue;
+       const double d=hypot(f->r[0],f->r[1]);if(!(d>0))continue;
+       const GfsVarPressureState*sj=j<0?s+i:s+j;
+       const double Vb=.5*(s[i].V+sj->V),Pb=.5*(s[i].P+sj->P),r0=fr*sqrt(Vb);
+       if(!(d<r0))continue;
+       const double kk=gam*Pb/(fr*fr),n0=f->r[0]/d,n1=f->r[1]/d;double vj0,vj1;
+       if(j<0){const double vn=s[i].v[0]*f->normal[0]+s[i].v[1]*f->normal[1];vj0=s[i].v[0]-2*vn*f->normal[0];vj1=s[i].v[1]-2*vn*f->normal[1];}
+       else{vj0=vp_sign(f->mirror,0)*sj->v[0];vj1=vp_sign(f->mirror,1)*sj->v[1];}
+       const double mag=kk*(r0-d),dd=n0*(vj0-s[i].v[0])+n1*(vj1-s[i].v[1]);
+       F0-=mag*n0;F1-=mag*n1;ht-=.5*mag*dd;om2+=2*kk/s[i].m;nact++;if(d/sqrt(Vb)<dmin)dmin=d/sqrt(Vb);
+      }
+      r[i].force[0]+=F0;r[i].force[1]+=F1;deposition[i]+=ht;vp_ps_om2[i]=om2;
+     }
+     vp_ps_n=n;
+     {static long calls=0;if(calls++%2000==0)fprintf(stderr,"[pair spring] f %.3g: %ld face records inside the range, smallest d/sqrtV %.4g\n",fr,nact,nact?dmin:0.);}
+    }
     long double heat=0;
     static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
     #pragma omp parallel for schedule(static) if(n>vp_par_min())

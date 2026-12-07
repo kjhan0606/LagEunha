@@ -342,6 +342,27 @@ static int face_response_rhs(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
  for(int i=0;i<n;i++){
   min_fraction=fmin(min_fraction,s[i].fraction);max_fraction=fmax(max_fraction,s[i].fraction);
  }
+ /* GFS_VAR_PAIR_SPRING=f (2026-12-07/08, default 0 = off; same rule as 2D fraction.inc): two generators that share a face
+  * and are closer than r0 = f V_ij^(1/D) (D = 1: the mean length of the two cells) repel each other with F = k (r0 - d),
+  * k = gamma P_ij V_ij / r0^2; a reflecting wall is the pair with the own mirror image (the 1D wall face is a mirror
+  * face). The work is exchanged with the heat of the two cells, half each; step limit 2 cfl / omega. */
+ static double ps_f=-1;if(ps_f<0){const char*e=getenv("GFS_VAR_PAIR_SPRING");ps_f=e?atof(e):0;if(!(ps_f>0)||!isfinite(ps_f))ps_f=0;}
+ {static int dbg=-1;if(dbg<0)dbg=getenv("GFS_VAR_PAIR_SPRING_DEBUG")!=NULL;
+  if(dbg&&ps_f>0){static long c0=0;if(c0++%200==0){const int i=n-1;const GfsFvGeometry*g=w->mesh.geometry+i;fprintf(stderr,"[pair spring 1d] last cell %d x %.6f V %.6f faces %d:",i,s[i].x[0],s[i].V,g->faces);
+    for(int k=0;k<g->faces;k++)fprintf(stderr," (j %d mirror %d r %.6f)",g->face[k].j,g->face[k].mirror,g->face[k].r[0]);fprintf(stderr,"\n");}}}
+ if(ps_f>0)for(int i=0;i<n;i++){
+  const GfsFvGeometry*g=w->mesh.geometry+i;double om2=0;
+  for(int k=0;k<g->faces;k++){
+   const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j>=n||(j<0&&!f->mirror))continue;      /* j < 0 with the mirror flag: reflecting wall, r = offset to the image */
+   const double d=fabs(f->r[0]);if(!(d>0))continue;
+   const GfsVarPressureState*sj=j<0?s+i:s+j;
+   const double Vb=.5*(s[i].V+sj->V),Pb=.5*(s[i].P+sj->P),r0=ps_f*Vb;if(!(d<r0))continue;
+   const double vj=j<0?-s[i].v[0]:vp_sign(f->mirror,0)*sj->v[0];
+   const double kk=w->c.gamma*Pb*Vb/(r0*r0),n0=f->r[0]/d,mag=kk*(r0-d),dd=n0*(vj-s[i].v[0]);
+   r[i].force[0]-=mag*n0;r[i].heat-=.5*mag*dd;om2+=2*kk/s[i].m;
+  }
+  if(om2>0){const double lim=2*w->c.cfl/sqrt(om2);a->dt=fmin(a->dt,lim);if(vp_cell_dt)vp_cell_dt[i]=fmin(vp_cell_dt[i],lim);}
+ }
  if(w->re_diff>0){
   for(int i=0;i<n;i++)r[i].entropy_factor=1;
   if(!vp_physical_viscosity(w,s,r,a)){free(c);a->failure=13;return 0;}
@@ -357,7 +378,7 @@ static int face_response_rhs(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
    c[i].cov_work+=.5*f->area/f->distance*face_dp(g,f,c+i)*(r[i].Wdot-wj);
   }
   double heat=r[i].heat;
-  if((!w->re_diff && heat<0)||!isfinite(heat)){free(c);a->failure=46;return 0;}
+  if((!w->re_diff && !(ps_f>0) && heat<0)||!isfinite(heat)){free(c);a->failure=46;return 0;}
   r[i].Kdot=(heat-c[i].cov_work)*s[i].K/s[i].U;r[i].entropy_factor=1;
   r[i].Vdot=w->bv[i]+w->vd[i];a->heat_sum+=heat;
   double udot=-s[i].P*r[i].Vdot+heat-c[i].cov_work;

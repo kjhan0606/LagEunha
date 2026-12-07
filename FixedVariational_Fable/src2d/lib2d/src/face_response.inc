@@ -993,6 +993,12 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   if(getenv("GFS_VAR_BOUND_AUDIT"))fprintf(stderr,"[BOUND2D coupled] step=%.4g cell=%d omega=%.4g (levers %.4g, jump %.4g)\n",worst>0?2*w->c.cfl/sqrt(worst):0,wi,sqrt(worst),wi>=0?sqrt(vp_coupled_om2[wi]):0,wi>=0?sqrt(hs_jump[wi]):0);
   free(hs_jump);hs_jump=NULL;
  }
+ if(vp_ps_n==n&&vp_ps_om2){      /* GFS_VAR_PAIR_SPRING: step limit 2 cfl / omega of the springs of each cell */
+  double worst=0;
+  #pragma omp parallel for schedule(static) reduction(max:worst) if(n>vp_par_min())
+  for(int i=0;i<n;i++){const double om2=vp_ps_om2[i];if(om2>worst)worst=om2;if(vp_cell_dt&&om2>0)vp_cell_dt[i]=fmin(vp_cell_dt[i],2*w->c.cfl/sqrt(om2));}
+  if(worst>0)a->dt=fmin(a->dt,2*w->c.cfl/sqrt(worst));
+ }
  if(pair_ledger)for(int i=0;i<n;i++)for(int d=0;d<2;d++)pair_ledger[i][6+d]=r[i].force[d];
  
  for(int i=0;i<n;i++){
@@ -1096,7 +1102,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
     c[i].cov_work+=.5*f->area/f->distance*dpw*(r[i].Wdot-wj);
    }
    double heat=r[i].heat;
-   if((!w->re_diff && !nopair_h && heat<0)||!isfinite(heat)){fbad=1;continue;}
+   if((!w->re_diff && !nopair_h && !(vp_pair_spring()>0) && heat<0)||!isfinite(heat)){fbad=1;continue;}      /* pair spring: the separation returns stored heat */
    r[i].Kdot=(heat-c[i].cov_work)*s[i].K/s[i].U;r[i].entropy_factor=1;
    r[i].Vdot=w->bv[i]+w->vd[i];
    double udot=-s[i].P*r[i].Vdot+heat-c[i].cov_work;
@@ -1136,7 +1142,7 @@ static int face_response_rhs_body(GfsVarPressureWorkspace*w,GfsVarPressureState*
   }
   double heat=r[i].heat;
   {static int nopair=-1;if(nopair<0){const char*e=getenv("GFS_VAR_CONTACT_NO_PAIR_FORCE");nopair=e&&!strcmp(e,"1");}
-  if((!w->re_diff && !nopair && heat<0)||!isfinite(heat)){free(c);a->failure=46;return 0;}}
+  if((!w->re_diff && !nopair && !(vp_pair_spring()>0) && heat<0)||!isfinite(heat)){free(c);a->failure=46;return 0;}}
   r[i].Kdot=(heat-c[i].cov_work)*s[i].K/s[i].U;r[i].entropy_factor=1;
   r[i].Vdot=w->bv[i]+w->vd[i];
   if(pair_ledger){pair_ledger[i][10]=w->bv[i];pair_ledger[i][11]=w->vd[i];}a->heat_sum+=heat;
