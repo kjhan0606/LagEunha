@@ -104,6 +104,8 @@ struct GfsVarPressureWorkspace {
  int cylinder,nt; GfsVarPressureState *sites; int *alias;
  int noclip;   /* region mode: exterior samples without the solid body (patch of a larger mesh) */
  int region_solid;   /* region mode of a mesh with the solid body: the cells of the patch are clipped by it as in the whole mesh */
+ /* GFS_VAR_PATCH_HIDDEN (v256): neighbours of the UNCLIPPED cell whose faces lie inside the solid (whole mesh only) */
+ int *hid_n,(*hid_j)[16];double (*hid_r)[16][2];int hid_cap;
  long *adj_off;int *adj_j;double (*adj_r)[2];   /* face lists imported from an evaluation done elsewhere (vp_import.inc); used instead of mesh.geometry by gfs_var_neighbors / gfs_var_level_limit */
  VpCylinderGrid cylinder_grid; void *box_gpu;
  GfsVarPressureBoundaryAudit boundary;

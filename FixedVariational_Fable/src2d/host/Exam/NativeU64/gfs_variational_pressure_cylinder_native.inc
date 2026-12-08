@@ -19,7 +19,7 @@ static int gfs_vp_cylinder_boundary(SimParameters*s,GfsVarPressureWorkspace*w,
  }
  if(VORORK4_TBPP(s))return 0;
  VORORK4_TBP(s)=(void*)copy;
- if(!gfs_material_evaluation_set(time,1e-4,1)){VORORK4_TBP(s)=(void*)saved;return 0;}
+ if(!gfs_material_evaluation_set(time,1e-4,1)){VORORK4_TBP(s)=(void*)saved;fprintf(stderr,"[CYL_BOUNDARY_FAIL] t=%.9g evaluation_set\n",time);return 0;}
  gfs_material_cylinder_padding(s,0);gfs_material_evaluation_clear();
  int nt=n+VORO_NPAD(s);
  if(n>nids){free(ids);ids=malloc((size_t)n*sizeof(*ids));nids=ids?n:0;}
@@ -28,6 +28,7 @@ static int gfs_vp_cylinder_boundary(SimParameters*s,GfsVarPressureWorkspace*w,
   #pragma omp parallel for schedule(static) if(n>8192)
   for(int i=0;i<n;i++)ids[i]=PINDX(copy+i);}
  const GfsCylinderMaterialSites*b=gfs_material_cylinder_sites(n,nt,ids);int ok=b&&all;
+ if(!ok)fprintf(stderr,"[CYL_BOUNDARY_FAIL] t=%.9g sites %d\n",time,b!=NULL);
  if(ok){
   treevorostressrk4particletype*pad=(void*)VORORK4_TBPP(s);double gamma=GAS_GAMMA(s);
   #pragma omp parallel for schedule(static) if(nt>8192)
@@ -37,6 +38,7 @@ static int gfs_vp_cylinder_boundary(SimParameters*s,GfsVarPressureWorkspace*w,
    all[j]=(GfsVarPressureState){{p->x,p->y},{p->vx,p->vy},m,P*pow(V/m,gamma),p->weight.W,V,U,P};
   }
   ok=gfs_var_pressure_cylinder(w,nt,all,b->alias,SIMBOX(s).x.max/NX(s));
+  if(!ok)fprintf(stderr,"[CYL_BOUNDARY_FAIL] t=%.9g geometry with the exterior samples (n %d, exterior %d)\n",time,n,nt-n);
   const char*dump=getenv("GFS_VAR_CYLINDER_INPUT_DUMP");
   if(ok&&dump){
    FILE*f=fopen(dump,"wb");int dims[2]={n,nt};

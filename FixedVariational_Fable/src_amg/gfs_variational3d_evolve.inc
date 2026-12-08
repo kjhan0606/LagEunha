@@ -264,6 +264,32 @@ static int v3_prepare_rates(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,doub
             }
         }
     }
+    /* GFS_VAR_PAIR_SPRING=f (2026-12-08, same rule as 2D fraction.inc and 1D face_response.inc; default 0 = off):
+     * face neighbours closer than r0 = f V_ij^(1/3) repel each other with F = k (r0 - d), k = gamma P_ij V_ij / r0^2;
+     * the work is exchanged with the heat of the two cells (half each); step limit 2 cfl / omega of the cell already
+     * within 1.5 r0. Each cell applies its own side of every face (the face list holds both directions). */
+    {static double psf=-1;if(psf<0){const char*e=getenv("GFS_VAR_PAIR_SPRING");psf=e?atof(e):0;if(!(psf>0)||!isfinite(psf))psf=0;}
+     if(psf>0){
+      double pbnd=INFINITY;long pact=0;
+      #pragma omp parallel for schedule(dynamic,256) reduction(min:pbnd) reduction(+:pact) if(par)
+      for(int i=0;i<n;i++){
+       const GfsFvGeometry*g=w->mesh.geometry+i;double om2=0;
+       for(int k=0;k<g->faces;k++){
+        const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j<0||j>=n)continue;
+        const double d=sqrt(f->r[0]*f->r[0]+f->r[1]*f->r[1]+f->r[2]*f->r[2]);if(!(d>0))continue;
+        const double Vb=.5*(u[i].V+u[j].V),Pb=.5*(u[i].P+u[j].P),r0=psf*cbrt(Vb),kk=s->gamma*Pb*Vb/(r0*r0);
+        if(d<1.5*r0)om2+=2*kk/u[i].m;
+        if(!(d<r0))continue;
+        double dd=0;for(int a=0;a<3;a++)dd+=f->r[a]/d*(vp_sign(f->mirror,a)*u[j].v[a]-u[i].v[a]);
+        const double mag=kk*(r0-d);
+        for(int a=0;a<3;a++)r[i].force[a]-=mag*f->r[a]/d;
+        r[i].heat-=.5*mag*dd;pact++;
+       }
+       if(om2>0){const double lim=2*s->courant/sqrt(om2);if(lim<pbnd)pbnd=lim;if(b->cell_bound&&lim<b->cell_bound[i])b->cell_bound[i]=lim;}
+      }
+      bnd=fmin(bnd,pbnd);
+      {static long calls=0;if(calls++%200==0)fprintf(stderr,"[pair spring 3d] f %.3g: %ld face records inside the range (evaluation %ld, n %d)\n",psf,pact,calls,n);}
+     }}
     *bound=fmin(*bound,bnd);v3_omega_max=ommax;
     if(getenv("LAG3D_VAR_BOUND_AUDIT"))fprintf(stderr,"[FACEBOUND] max omega_f=%.6g 2/omega=%.6g\n",v3_omega_max,2/v3_omega_max);
     v3_omega_max=0;
@@ -519,7 +545,7 @@ static int v3_rhs(g3sim*s,Var3*b,GfsVarPressureState*u,Var3Rate*r,double horizon
         double thermal=-u[i].P*r[i].Vdot+r[i].heat-b->shape[i].cov_work;
         work+=thermal;sum+=fabs(thermal);
         for(int d=0;d<3;d++){double mech=u[i].v[d]*r[i].force[d];work+=mech;sum+=fabs(mech);}
-        if(!isfinite(r[i].Kdot)||!(r[i].heat>=0)){if(getenv("LAG3D_CONTACT_TIMING"))fprintf(stderr,"[var3d] reject cell=%d heat=%.6g Kdot=%.6g h=%.4g\n",i,r[i].heat,r[i].Kdot,horizon);goto done;}
+        if(!isfinite(r[i].Kdot)||(!(r[i].heat>=0)&&!(getenv("GFS_VAR_PAIR_SPRING")&&atof(getenv("GFS_VAR_PAIR_SPRING"))>0))){if(getenv("LAG3D_CONTACT_TIMING"))fprintf(stderr,"[var3d] reject cell=%d heat=%.6g Kdot=%.6g h=%.4g\n",i,r[i].heat,r[i].Kdot,horizon);goto done;}
     }
     *defect=(double)(fabsl(work)/fmaxl(sum,1e-25L));
     if(b->ncell)*defect=0;      /* a patch is an open system: no identity of its own */

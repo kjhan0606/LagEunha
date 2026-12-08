@@ -356,10 +356,10 @@ static int face_response_rhs(GfsVarPressureWorkspace*w,GfsVarPressureState*s,
    const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j>=n||(j<0&&!f->mirror))continue;      /* j < 0 with the mirror flag: reflecting wall, r = offset to the image */
    const double d=fabs(f->r[0]);if(!(d>0))continue;
    const GfsVarPressureState*sj=j<0?s+i:s+j;
-   const double Vb=.5*(s[i].V+sj->V),Pb=.5*(s[i].P+sj->P),r0=ps_f*Vb;if(!(d<r0))continue;
+   const double Vb=.5*(s[i].V+sj->V),Pb=.5*(s[i].P+sj->P),r0=ps_f*Vb;if(d<1.5*r0)om2+=2*w->c.gamma*Pb*Vb/(r0*r0)/s[i].m;if(!(d<r0))continue;      /* step limit already within 1.5 r0 (as 2D v254) */
    const double vj=j<0?-s[i].v[0]:vp_sign(f->mirror,0)*sj->v[0];
    const double kk=w->c.gamma*Pb*Vb/(r0*r0),n0=f->r[0]/d,mag=kk*(r0-d),dd=n0*(vj-s[i].v[0]);
-   r[i].force[0]-=mag*n0;r[i].heat-=.5*mag*dd;om2+=2*kk/s[i].m;
+   r[i].force[0]-=mag*n0;r[i].heat-=.5*mag*dd;
   }
   if(om2>0){const double lim=2*w->c.cfl/sqrt(om2);a->dt=fmin(a->dt,lim);if(vp_cell_dt)vp_cell_dt[i]=fmin(vp_cell_dt[i],lim);}
  }

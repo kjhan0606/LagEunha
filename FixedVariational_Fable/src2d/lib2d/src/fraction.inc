@@ -444,16 +444,30 @@ static int material_fraction_response(GfsVarPressureWorkspace *w,GfsVarPressureS
      for(int i=0;i<n;i++){
       const GfsFvGeometry*g=w->mesh.geometry+i;double F0=0,F1=0,ht=0,om2=0;
       for(int k=0;k<g->faces;k++){
-       const GfsFvNativeFace*f=g->face+k;const int j=f->j;if(j>=n)continue;
+       const GfsFvNativeFace*f=g->face+k;const int j=f->j;
        const double d=hypot(f->r[0],f->r[1]);if(!(d>0))continue;
-       const GfsVarPressureState*sj=j<0?s+i:s+j;
-       const double Vb=.5*(s[i].V+sj->V),Pb=.5*(s[i].P+sj->P),r0=fr*sqrt(Vb);
+       /* v257: a face to an exterior sample (j >= n: a held cell of a patch, a cell of another rank, an inflow / outflow
+        * sample) acts on this cell's side with the sample's state, as every other face does; the sample's own side is
+        * computed where it is a cell. Before, a patch cell next to a sample missed that spring (1 vs 4 ranks differed). */
+       const GfsVarPressureState*sj=j<0?s+i:j<n?s+j:vp_cyl_state(w,s,j);
+       static double pref=-1;if(pref<0){const char*e=getenv("GFS_VAR_PAIR_SPRING_PREF");pref=e?atof(e):0;if(!(pref>0))pref=0;}
+       /* GFS_VAR_PAIR_SPRING_PREF=P (TEST v255): a constant pressure scale for the stiffness instead of the pressure of the
+        * pair (with the pair pressure the stiffness follows the compression of the very cells it pushes apart) */
+       /* v258: the pressure of an exterior sample from its own U and V (the states that the distributed runner hands over
+        * carry P = 0 for samples; cells get P from the operator) */
+       const double Pj=j>=n&&sj->V>0?(gam-1)*sj->U/sj->V:sj->P;
+       const double Vb=.5*(s[i].V+sj->V),Pb=pref>0?pref:.5*(s[i].P+Pj),r0=fr*sqrt(Vb);
+       const double kk=gam*Pb/(fr*fr);
+       /* v254: the step limit of the spring also for a pair that is still outside the range but within 1.5 r0: the
+        * steps of a macro step are chosen at its start, and a pair that enters the range during the step would
+        * otherwise meet the stiffness without ticks (trace of the f = 0.2 failure: bursts of |v| up to 20 in ticks) */
+       if(d<1.5*r0)om2+=2*kk/s[i].m;
        if(!(d<r0))continue;
-       const double kk=gam*Pb/(fr*fr),n0=f->r[0]/d,n1=f->r[1]/d;double vj0,vj1;
+       const double n0=f->r[0]/d,n1=f->r[1]/d;double vj0,vj1;
        if(j<0){const double vn=s[i].v[0]*f->normal[0]+s[i].v[1]*f->normal[1];vj0=s[i].v[0]-2*vn*f->normal[0];vj1=s[i].v[1]-2*vn*f->normal[1];}
        else{vj0=vp_sign(f->mirror,0)*sj->v[0];vj1=vp_sign(f->mirror,1)*sj->v[1];}
        const double mag=kk*(r0-d),dd=n0*(vj0-s[i].v[0])+n1*(vj1-s[i].v[1]);
-       F0-=mag*n0;F1-=mag*n1;ht-=.5*mag*dd;om2+=2*kk/s[i].m;nact++;if(d/sqrt(Vb)<dmin)dmin=d/sqrt(Vb);
+       F0-=mag*n0;F1-=mag*n1;ht-=.5*mag*dd;nact++;if(d/sqrt(Vb)<dmin)dmin=d/sqrt(Vb);
       }
       r[i].force[0]+=F0;r[i].force[1]+=F1;deposition[i]+=ht;vp_ps_om2[i]=om2;
      }

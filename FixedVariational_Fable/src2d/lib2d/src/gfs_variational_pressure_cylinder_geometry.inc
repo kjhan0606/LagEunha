@@ -54,12 +54,15 @@ int gfs_var_neighbors(const GfsVarPressureWorkspace*w,int i,int cap,int*j,double
  if(!w||!w->mesh.geometry||i<0||i>=w->c.n)return -1;
  const GfsFvGeometry*g=w->mesh.geometry+i;
  for(int k=0;k<g->faces&&k<cap;k++){j[k]=g->face[k].mirror&&g->face[k].j==i?-1:g->face[k].j;r[k][0]=g->face[k].r[0];r[k][1]=g->face[k].r[1];}
- return g->faces;
+ int nf=g->faces;
+ if(w->hid_n&&i<w->hid_cap)for(int q=0;q<w->hid_n[i];q++){if(nf<cap){j[nf]=w->hid_j[i][q];r[nf][0]=w->hid_r[i][q][0];r[nf][1]=w->hid_r[i][q][1];}nf++;}
+ return nf;
 }
 void gfs_var_pressure_boundary_audit(const GfsVarPressureWorkspace*w,GfsVarPressureBoundaryAudit*a){if(w&&a)*a=w->boundary;}
 /* diagnostic of a failed clip: 1 measure, 2 zero-length edge, 3 generator not on the fluid side of a wall
  * facet (value = twice its signed distance), 4 volume mismatch (value) */
 static _Thread_local int vp_clip_reason=0;static _Thread_local double vp_clip_value=0;
+static int vp_patch_hidden(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_PATCH_HIDDEN");v=e&&!strcmp(e,"1");}return v;}
 static int vp_cylinder_clip(GfsVarPressureWorkspace*w,int i){
  GfsFvGeometry*g=w->mesh.geometry+i;
  double x=w->mesh.cell[i].q[0],y=w->mesh.cell[i].q[1],radius=0;
@@ -114,6 +117,17 @@ static int vp_cylinder_clip(GfsVarPressureWorkspace*w,int i){
  }
  if(fv_cell_moments(g,2)||fabs(g->V/measure.volume-1)>1e-10){vp_clip_reason=4;vp_clip_value=g->V/measure.volume-1;goto done;}
  g->V=measure.volume;g->centroid[0]=measure.cx;g->centroid[1]=measure.cy;ok=1;
+ /* GFS_VAR_PATCH_HIDDEN=1 (v256, default off): the neighbours of the unclipped cell whose faces were removed by the clip
+  * (they lie inside the solid) still bound the cell where its unclipped polygon passes through the solid. A patch of the
+  * local ticks builds its cells unclipped from its own slots and clips them afterwards; without these neighbours a wall
+  * cell of a patch can extend through the solid and keep fluid area that the whole mesh gives to other cells (traced
+  * 2026-12-08: patch volume 36x the whole-mesh volume of the same state). They are recorded here, in the whole mesh,
+  * and gfs_var_neighbors lists them, so the patch takes them as cells or samples. */
+ if(vp_patch_hidden()&&!w->noclip&&w->hid_n&&i<w->hid_cap){int c=0;
+  for(int k=0;k<np;k++){const int j=old[k].j;if(j<0||j>=w->c.n||old[k].mirror)continue;
+   int kept=0;for(int q=0;q<g->faces;q++)if(g->face[q].j==j){kept=1;break;}
+   if(!kept&&c<16){w->hid_j[i][c]=j;w->hid_r[i][c][0]=old[k].r[0];w->hid_r[i][c][1]=old[k].r[1];c++;}}
+  w->hid_n[i]=c;}
  done:free(old);free(mem);free(tag);return !ok;
 }
 static void vp_cylinder_grid_free(VpCylinderGrid*g){
@@ -208,6 +222,8 @@ static int vp_cylinder_geometry(GfsVarPressureWorkspace*w,const GfsVarPressureSt
   m.cell[j].W=a>=0?W[a]:w->sites[j].W;Wmax=fmax(Wmax,m.cell[j].W);
  }
  if(!w->mesh.geometry)w->mesh.geometry=calloc(n,sizeof(*w->mesh.geometry));m.geometry=w->mesh.geometry;
+ if(vp_patch_hidden()&&!w->noclip){if(w->hid_cap<n){free(w->hid_n);free(w->hid_j);free(w->hid_r);w->hid_n=malloc((size_t)n*sizeof(int));w->hid_j=malloc((size_t)n*sizeof(*w->hid_j));w->hid_r=malloc((size_t)n*sizeof(*w->hid_r));w->hid_cap=w->hid_n&&w->hid_j&&w->hid_r?n:0;}
+  if(w->hid_n)memset(w->hid_n,0,(size_t)w->hid_cap*sizeof(int));}
  double*boxw=!fv_localw_on()?NULL:((long)n*64<(long)grid->total?vp_boxw_build_cells(&m,nc,head,next,n,(const double(*)[3])x,cw):fv_boxw_build(&m,nc,head,next));
  fv_boxw=boxw;fv_boxw_total=grid->total;   /* distance-resolved weight bound */
 /* 2026-12-06 (v213): a patch of the local ticks (n <= 1024) is built in parallel too, one cell per chunk; the cells are

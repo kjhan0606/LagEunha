@@ -843,9 +843,17 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  gfs_vp_mb_c=&c;gfs_vp_mb_n=n;gfs_vp_mb_scalar=scalar;
  if(getenv("GFS_VAR_DIST_TEST"))gfs_vp_dist_test(&c,n,p,scalar,dye_initial);      /* DIAGNOSTIC, all ranks, first call */
  if(gfs_vp_mb_on()&&(cylinder||rt||sedov||gresho||c.gravity[0]!=0||c.gravity[1]!=0)){fprintf(stderr,"[MPI_BLOCKS] only the periodic box is supported\n");MPI_Abort(MPI_COMM(s),99);}
- GfsVarPressureState*b=calloc(n,sizeof(*b)),*a=calloc(n,sizeof(*a)),*out=calloc(n,sizeof(*out));
- GfsVarPressureRate*r0=calloc(n,sizeof(*r0)),*r1=calloc(n,sizeof(*r1)),*rend=calloc(n,sizeof(*rend));
- if(!b||!a||!out||!r0||!r1||!rend)MPI_Abort(MPI_COMM(s),99);
+ /* v260 (parallel efficiency): the six state arrays are kept between steps and zeroed in parallel (they were calloc'ed
+  * and page-faulted by the main thread every step, ~4 % of the KH wall time at 16 threads) */
+ static GfsVarPressureState*kb=NULL,*ka=NULL,*kout=NULL;static GfsVarPressureRate*kr0=NULL,*kr1=NULL,*krend=NULL;static int kcap=0;
+ if(n>kcap){free(kb);free(ka);free(kout);free(kr0);free(kr1);free(krend);kcap=n+n/8+16;
+  kb=malloc((size_t)kcap*sizeof(*kb));ka=malloc((size_t)kcap*sizeof(*ka));kout=malloc((size_t)kcap*sizeof(*kout));
+  kr0=malloc((size_t)kcap*sizeof(*kr0));kr1=malloc((size_t)kcap*sizeof(*kr1));krend=malloc((size_t)kcap*sizeof(*krend));
+  if(!kb||!ka||!kout||!kr0||!kr1||!krend)MPI_Abort(MPI_COMM(s),99);}
+ GfsVarPressureState*b=kb,*a=ka,*out=kout;GfsVarPressureRate*r0=kr0,*r1=kr1,*rend=krend;
+ #pragma omp parallel for schedule(static) if(n>4096)
+ for(int i=0;i<n;i++){memset(b+i,0,sizeof(*b));memset(a+i,0,sizeof(*a));memset(out+i,0,sizeof(*out));
+  memset(r0+i,0,sizeof(*r0));memset(r1+i,0,sizeof(*r1));memset(rend+i,0,sizeof(*rend));}
  unsigned char*prescribed=NULL;
  double h=0;GfsVarPressureAudit audit[3]={{0}};int success=0,attempt=0;
  if(root){
@@ -909,10 +917,16 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
      * evaluation saw to 4 ulp (checked by the host at the end of every step); the stored evaluation is taken
      * over within that tolerance */
     if(scalar)for(int i=0;i<n&&fs_hit;i++)fs_hit=fabs(dye_initial[i]-fs_dye[i])<=8*DBL_EPSILON*(1+fabs(fs_dye[i]));
-    for(int i=0;i<n&&fs_hit;i++)fs_hit=b[i].x[0]==fs_s[i].x[0]&&b[i].x[1]==fs_s[i].x[1]&&b[i].v[0]==fs_s[i].v[0]&&b[i].v[1]==fs_s[i].v[1]&&
-     b[i].m==fs_s[i].m&&b[i].W==fs_s[i].W&&b[i].V==fs_s[i].V&&b[i].U==fs_s[i].U;
+    if(fs_hit){int miss=0;      /* v260: parallel comparison and copies */
+     #pragma omp parallel for schedule(static) reduction(|:miss) if(n>4096)
+     for(int i=0;i<n;i++)if(!(b[i].x[0]==fs_s[i].x[0]&&b[i].x[1]==fs_s[i].x[1]&&b[i].v[0]==fs_s[i].v[0]&&b[i].v[1]==fs_s[i].v[1]&&
+      b[i].m==fs_s[i].m&&b[i].W==fs_s[i].W&&b[i].V==fs_s[i].V&&b[i].U==fs_s[i].U))miss=1;
+     fs_hit=!miss;}
     if(gfs_vp_dist_sim)fs_hit=gfs_vp_dist_and(fs_hit);
-    if(fs_hit){memcpy(b,fs_s,(size_t)n*sizeof(*b));memcpy(r0,fs_r,(size_t)n*sizeof(*r0));audit[0]=fs_a;fs_used++;fs_open=fs_carry;}else fs_missed++;
+    if(fs_hit){
+     #pragma omp parallel for schedule(static) if(n>4096)
+     for(int i=0;i<n;i++){b[i]=fs_s[i];r0[i]=fs_r[i];}
+     audit[0]=fs_a;fs_used++;fs_open=fs_carry;}else fs_missed++;
    }
    /* state returned by a step without a closing evaluation and not recognised (reordered by the host): its stored
     * volumes belong to the predicted weights, so the start evaluation below replaces them */
@@ -1262,7 +1276,7 @@ static double gfs_variational_pressure_native_body(SimParameters*s){
  /* Existing device geometry is stale after this CPU variational step. */
  gpu_get_context()->tess_faces_on_device=0;
  gfs_var_bound_mask(NULL);gfs_vp_stage_skip=NULL;free(prescribed);
- free(b);free(a);free(out);free(r0);free(r1);free(rend);return h;
+ return h;      /* v260: the state arrays are kept (static) */
 }
 /* The runner reads the box from Xmin/Xmax/Ymin/Ymax_HydroExam. With the replicated view these are the box of the run;
  * on a rank of the distributed runner they are the domain of that rank: the box of the run is put there for the step. */
