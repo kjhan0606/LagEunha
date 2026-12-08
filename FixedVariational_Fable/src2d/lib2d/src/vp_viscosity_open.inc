@@ -161,15 +161,15 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
   const long T=foff[n];
   double*fq=malloc((size_t)T*sizeof(double)+8),*fki=malloc((size_t)T*sizeof(double)+8),*fkj=malloc((size_t)T*sizeof(double)+8),*fad=malloc((size_t)T*sizeof(double)+8);
   int*fja=malloc((size_t)T*sizeof(int)+8);unsigned char*flim=malloc((size_t)T+8);
-  int*cnt=calloc((size_t)n+1,sizeof(int));long*io=malloc((size_t)(n+1)*sizeof(long));
-  if(fq&&fki&&fkj&&fad&&fja&&flim&&cnt&&io){
+  int*cnt=calloc((size_t)n+1,sizeof(int));long*io=malloc((size_t)(n+1)*sizeof(long));unsigned char*bnd=calloc((size_t)n+1,1);
+  if(fq&&fki&&fkj&&fad&&fja&&flim&&cnt&&io&&bnd){
    #pragma omp parallel for schedule(static)
    for(int i=0;i<n;i++){
     const GfsFvGeometry*g=w->mesh.geometry+i;
     for(int k=0;k<g->faces;k++){
      const long sl=foff[i]+k;const GfsFvNativeFace*f=g->face+k;const int j=f->j;
      fja[sl]=-1;fq[sl]=0;fki[sl]=fkj[sl]=fad[sl]=0;flim[sl]=0;
-     if(j<0)continue;
+     if(j<0){bnd[i]=1;continue;}
      if(chi>0){
       const GfsVarPressureState*sj=vp_cyl_state(w,s,j);const int jc=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);
       const double k0=chi*.5*(s[i].m/s[i].V+sj->m/sj->V)*f->area/f->distance;
@@ -178,7 +178,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
       fq[sl]=kf*(sj->P*sj->V/sj->m-s[i].P*s[i].V/s[i].m)/g1;flim[sl]=(unsigned char)lim;
       fki[sl]=kf/s[i].m;fkj[sl]=jc>=0?kf/s[jc].m:0;
      }
-     const int ja=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);fja[sl]=ja;
+     const int ja=j<n?j:(w->alias&&w->alias[j]>=0?w->alias[j]:-1);fja[sl]=ja;if(ja<0)bnd[i]=1;
      if(ja>=0){const double z=f->area/f->distance,*bb=w->visc[i];
       fad[sl]=phi[i]*2*nu*s[i].m/s[ja].m*Si[i]*z*hypot(bb[0]*f->r[0]+bb[1]*f->r[1],bb[1]*f->r[0]+bb[2]*f->r[1]);
       #pragma omp atomic
@@ -197,8 +197,7 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
     #pragma omp parallel for schedule(static)
     for(int t=0;t<n;t++){long*e=inc+io[t];const int m=(int)(io[t+1]-io[t]);
      for(int x=1;x<m;x++){const long v=e[x];int y=x-1;while(y>=0&&e[y]>v){e[y+1]=e[y];y--;}e[y+1]=v;}}
-    long*own=malloc((size_t)(n+1)*sizeof(long));
-    if(own){
+    {
      #pragma omp parallel for schedule(static)
      for(int t=0;t<n;t++){
       long a0=foff[t],a1=foff[t+1],b0=io[t],b1=io[t+1];const GfsFvGeometry*g=w->mesh.geometry+t;
@@ -224,8 +223,8 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
        }
       }
      }
-     /* global sums in the serial order of (cell, face) over the faces that contribute to them */
-     for(int i=0;i<n;i++){const GfsFvGeometry*g=w->mesh.geometry+i;
+     /* global sums in the serial order of (cell, face), over the cells with a wall or exterior face only (bnd) */
+     for(int i=0;i<n;i++){if(!bnd[i])continue;const GfsFvGeometry*g=w->mesh.geometry+i;
       for(int k=0;k<g->faces;k++){const long sl=foff[i]+k;const GfsFvNativeFace*f=g->face+k;const int j=f->j;const double fx=pq[2*sl],fy=pq[2*sl+1];
        if(j<0){
         if(noslip){fw[0]-=2*fx;fw[1]-=2*fy;}
@@ -235,12 +234,12 @@ static int vp_physical_viscosity_open(GfsVarPressureWorkspace*w,const GfsVarPres
         if(chi>0&&fja[sl]<0)ext+=fq[sl];
         if(fja[sl]<0){const GfsVarPressureState*sj=vp_cyl_state(w,s,j);ext+=fx*vp_sign(f->mirror,0)*sj->v[0]+fy*vp_sign(f->mirror,1)*sj->v[1];}
        }}}
-     done_par=1;free(own);
+     done_par=1;
     }
    }
    free(inc);free(pos);
   }
-  free(fq);free(fki);free(fkj);free(fad);free(fja);free(flim);free(cnt);free(io);
+  free(fq);free(fki);free(fkj);free(fad);free(fja);free(flim);free(cnt);free(io);free(bnd);
  }
  if(!done_par)
  for(int i=0;i<n;i++){
