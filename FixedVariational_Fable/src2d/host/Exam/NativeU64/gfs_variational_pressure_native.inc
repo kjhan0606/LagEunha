@@ -313,6 +313,7 @@ static int gfs_vp_block_kdk(treevorostressrk4particletype*p,GfsVarPressureWorksp
   if(ldexp(H,-Lmax)>hb)H=ldexp(hb,Lmax);
   N=1<<Lmax;
   for(int i=0;i<n;i++){int L=0;if(!(skip&&skip[i]))while(L<Lmax&&ldexp(H,-L)>bound[i]*shrink)L++;lev[i]=L;}
+  if(gfs_vp_dist_sim)gfs_vp_cost_add(n,lev);      /* v262: work of the own cells for the work-weighted decomposition */
   {static int hist=-1;if(hist<0)hist=getenv("GFS_VAR_BLOCK_HIST")!=NULL;      /* DIAGNOSTIC: cells per level of the top step */
    if(hist){long hc[13]={0};for(int i=0;i<n;i++)if(!(skip&&skip[i]))hc[lev[i]<12?lev[i]:12]++;
     fprintf(stderr,"[BLOCK_HIST] top step %.6g tick %.6g levels %d cells",H,ldexp(H,-Lmax),Lmax);for(int L=0;L<=Lmax&&L<13;L++)fprintf(stderr," %ld",hc[L]);fprintf(stderr,"\n");}}

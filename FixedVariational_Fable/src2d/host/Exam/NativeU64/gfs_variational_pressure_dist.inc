@@ -8,6 +8,74 @@
  * the copy nearest to the own box is a material slot (depth 1) when it lies within dm of the box (maximum norm) and its
  * other copies are alias slots of it; a particle with no copy within dm gives prescribed samples. */
 extern void*gfs_material_mpi_original(void);
+/* K-SECTION COMMUNICATION (v263, 2026-12-09, user: "통신도 k-section으로 바꿔"). Every exchange of the distributed
+ * runner (halo states, closure iterates of the sweeps, dye, patch plans, id requests) was an MPI_Alltoallv over all
+ * ranks. gfs_ks_alltoallv moves the same segments (one per source-destination pair, the same counts and displacements)
+ * along the recursive multi-section hierarchy of the run, as adv_justppadding() of the original code (RkS/mpirks.c)
+ * moves the padding particles: at level l (DoDeInfo l, nsubgroup groups of subgroupsize ranks) a rank makes the rounds
+ * igroup = 1 .. nsubgroup-1 with MPI_Sendrecv to myid + subgroupsize*igroup and from myid - subgroupsize*igroup in the
+ * communicator of the level, and hands over every held segment whose destination lies in subgroup
+ * (subgroupid + igroup) mod nsubgroup of that level; after the last level every held segment is addressed to the rank
+ * itself and is placed at the displacement of its source. Only point-to-point messages between the partners of the
+ * hierarchy; the placement equals that of MPI_Alltoallv, so the results are bitwise the same.
+ * v266 (user, 2026-12-09: "K-section 통신으로 고정해"): the only communication of the runner; the MPI_Alltoallv
+ * fallback (GFS_VAR_DIST_KSECTION=0) is removed. */
+static SimParameters*gfs_vp_dist_sim;
+typedef struct{int dst,src;long long nb;}GfsKsHdr;
+typedef struct{GfsKsHdr*h;char*d;long nh,caph;long long nd,capd;}GfsKsSet;
+static void gfs_ks_push(GfsKsSet*S,GfsKsHdr h,const char*data,MPI_Comm comm){
+ if(S->nh==S->caph){S->caph=S->caph?2*S->caph:16;S->h=realloc(S->h,(size_t)S->caph*sizeof(*S->h));if(!S->h)MPI_Abort(comm,99);}
+ if(S->nd+h.nb>S->capd){long long c=S->capd?2*S->capd:4096;while(c<S->nd+h.nb)c*=2;S->d=realloc(S->d,(size_t)c);if(!S->d)MPI_Abort(comm,99);S->capd=c;}
+ S->h[S->nh++]=h;if(h.nb)memcpy(S->d+S->nd,data,(size_t)h.nb);S->nd+=h.nb;
+}
+static int gfs_ks_alltoallv(const void*sb,const int*scnt,const int*sdsp,MPI_Datatype st,void*rb,const int*rcnt,const int*rdsp,MPI_Datatype rt,MPI_Comm comm){
+ SimParameters*s=gfs_vp_dist_sim;
+ int same=MPI_UNEQUAL;if(s)MPI_Comm_compare(comm,MPI_COMM(s),&same);
+ if(!s||(same!=MPI_IDENT&&same!=MPI_CONGRUENT)||NDDINFO(s)<1){fprintf(stderr,"[KSECTION] exchange outside the run's multi-section\n");MPI_Abort(comm,99);}
+ int me=0,ranks=1;MPI_Comm_rank(comm,&me);MPI_Comm_size(comm,&ranks);
+ const int nd=NDDINFO(s);const DoDeInfo*dd=TVORORK4_DDINFO(s);
+ /* subgroup of every rank at every level (static for the run; checked against the rank count) */
+ static int*sub=NULL;static int sub_r=0,sub_nd=0;
+ if(!sub||sub_r!=ranks||sub_nd!=nd){free(sub);sub=malloc((size_t)ranks*nd*sizeof(int));int*mine=malloc((size_t)nd*sizeof(int));
+  if(!sub||!mine)MPI_Abort(comm,99);for(int l=0;l<nd;l++)mine[l]=dd[l].subgroupid;
+  MPI_Allgather(mine,nd,MPI_INT,sub,nd,MPI_INT,comm);free(mine);sub_r=ranks;sub_nd=nd;}
+ int ts=0,tr=0;MPI_Type_size(st,&ts);MPI_Type_size(rt,&tr);
+ GfsKsSet H={0},K={0};
+ for(int r=0;r<ranks;r++){const long long nb=(long long)scnt[r]*ts;
+  if(r==me){if(nb!=(long long)rcnt[me]*tr)MPI_Abort(comm,99);if(nb)memcpy((char*)rb+(size_t)rdsp[me]*tr,(const char*)sb+(size_t)sdsp[me]*ts,(size_t)nb);}
+  else if(nb>0)gfs_ks_push(&H,(GfsKsHdr){r,me,nb},(const char*)sb+(size_t)sdsp[r]*ts,comm);}
+ for(int l=0;l<nd;l++){
+  const int ns=dd[l].nsubgroup,sz=dd[l].subgroupsize,sg=dd[l].subgroupid,lid=dd[l].myid,ln=dd[l].nid;const MPI_Comm lc=dd[l].com;
+  if(ns<=1)continue;
+  for(int ig=1;ig<ns;ig++){
+   const int dest=(lid+sz*ig+ln)%ln,src=(lid-sz*ig+ln)%ln,tg=(sg+ig)%ns;
+   /* split the held segments: to the partner (destination in subgroup tg of this level) or kept */
+   K.nh=0;K.nd=0;long ns_=0;long long nbs=0;
+   for(long q=0;q<H.nh;q++)if(sub[(size_t)H.h[q].dst*nd+l]==tg){ns_++;nbs+=H.h[q].nb;}
+   char*out=malloc((size_t)(ns_*sizeof(GfsKsHdr)+nbs)+8);if(!out)MPI_Abort(comm,99);
+   {char*ph=out,*pd=out+ns_*sizeof(GfsKsHdr);long long off=0;
+    for(long q=0;q<H.nh;q++){const GfsKsHdr h=H.h[q];const char*d=H.d+off;off+=h.nb;
+     if(sub[(size_t)h.dst*nd+l]==tg){memcpy(ph,&h,sizeof h);ph+=sizeof h;memcpy(pd,d,(size_t)h.nb);pd+=h.nb;}
+     else gfs_ks_push(&K,h,d,comm);}}
+   long long sizes[2]={ns_,nbs},rsz[2]={0,0};MPI_Status stt;
+   MPI_Sendrecv(sizes,2,MPI_LONG_LONG,dest,71,rsz,2,MPI_LONG_LONG,src,71,lc,&stt);
+   const long long ob=ns_*(long long)sizeof(GfsKsHdr)+nbs,ib=rsz[0]*(long long)sizeof(GfsKsHdr)+rsz[1];
+   if(ob>INT_MAX||ib>INT_MAX)MPI_Abort(comm,99);
+   char*in=malloc((size_t)ib+8);if(!in)MPI_Abort(comm,99);
+   MPI_Sendrecv(out,(int)ob,MPI_BYTE,dest,72,in,(int)ib,MPI_BYTE,src,72,lc,&stt);
+   free(out);
+   {GfsKsSet T=H;H=K;K=T;}      /* kept segments become the held set; the received ones are appended */
+   {const char*ph=in,*pd=in+rsz[0]*sizeof(GfsKsHdr);for(long q=0;q<rsz[0];q++){GfsKsHdr h;memcpy(&h,ph,sizeof h);ph+=sizeof h;gfs_ks_push(&H,h,pd,comm);pd+=h.nb;}}
+   free(in);
+  }
+ }
+ {long long off=0;
+  for(long q=0;q<H.nh;q++){const GfsKsHdr h=H.h[q];
+   if(h.dst!=me||h.src<0||h.src>=ranks||h.nb!=(long long)rcnt[h.src]*tr){fprintf(stderr,"[KSECTION] rank %d: segment %d -> %d (%lld bytes) not delivered\n",me,h.src,h.dst,h.nb);MPI_Abort(comm,99);}
+   memcpy((char*)rb+(size_t)rdsp[h.src]*tr,H.d+off,(size_t)h.nb);off+=h.nb;}}
+ free(H.h);free(H.d);free(K.h);free(K.d);
+ return MPI_SUCCESS;
+}
 typedef struct{long long id;int k;}GfsVpDistKey;
 static int gfs_vp_dist_key_order(const void*a,const void*b){
  const GfsVpDistKey*x=a,*y=b;if(x->id!=y->id)return (x->id>y->id)-(x->id<y->id);return (x->k>y->k)-(x->k<y->k);
@@ -40,6 +108,89 @@ static void gfs_vp_dist_boxes(DoDeInfo*dd,int nd,SimBoxRange box){
   }
   dd[i].lgroup.xyz.xmin=lo[0];dd[i].lgroup.xyz.ymin=lo[1];dd[i].lgroup.xyz.xmax=hi[0];dd[i].lgroup.xyz.ymax=hi[1];
  }
+}
+/* GFS_VAR_DIST_BALANCE=1 (v262, 2026-12-09, user: "일의 양 기준으로 분할하시오"): WORK-WEIGHTED DECOMPOSITION.
+ * The static multi-section gives every rank the same number of cells, but the local ticks gather in a few places (the
+ * KH shear layer), so at 16 ranks the evaluation time of the ranks ranged from 26 to 45 s and the slowest rank set the
+ * pace (runs/rankscale261). Each own cell accumulates its work 2^level (ticks of its level) at every macro step; at a
+ * migration the ranks gather (x, y, work) of all cells and every rank recomputes the pivots of its path of the
+ * recursive multi-section so that each subgroup carries an equal share of the work (integer sums: the same pivots on
+ * every rank and for any thread count), with a box at least 12 mean spacings wide (the halo is 10 deep). The boxes
+ * follow from the pivots (gfs_vp_dist_boxes), the host migration then moves the particles to their new owners. Only the
+ * ownership changes; the results of different decompositions agree to round-off (1 vs 4 ranks, 2026-12-08). */
+static int gfs_vp_dist_balance_on(void){static int v=-1;if(v<0){const char*e=getenv("GFS_VAR_DIST_BALANCE");v=e&&!strcmp(e,"1");}return v;}
+static long long*gfs_vp_cost=NULL;static int gfs_vp_cost_n=0;
+static void gfs_vp_cost_add(int n,const int*lev){
+ if(!gfs_vp_dist_balance_on())return;
+ if(gfs_vp_cost_n!=n){free(gfs_vp_cost);gfs_vp_cost=calloc((size_t)(n>0?n:1),sizeof(long long));gfs_vp_cost_n=gfs_vp_cost?n:0;if(!gfs_vp_cost)return;}
+ #pragma omp parallel for schedule(static) if(n>4096)
+ for(int i=0;i<n;i++)gfs_vp_cost[i]+=1LL<<(lev[i]<20?lev[i]:20);
+}
+/* v265 (2026-12-09): the local box of the host (Xmin/Xmax/Ymin/Ymax_HydroExam, set once from the static slabs at the
+ * start) is used by host routines that bin the own particles, e.g. kh_makemap (a cell grid over the local box: a
+ * particle outside it is written out of bounds - the heap corruption at the final output of v262 / v264 with moved
+ * pivots). When the pivots move, the local box takes the box of the last level of the multi-section. */
+static void gfs_vp_dist_local_box(SimParameters*s){
+ const int nd=NDDINFO(s)>0?NDDINFO(s):1;const BoxMinMax b=TVORORK4_DDINFO(s)[nd-1].lgroup.xyz;
+ Xmin_HydroExam(s)=b.xmin;Xmax_HydroExam(s)=b.xmax;Ymin_HydroExam(s)=b.ymin;Ymax_HydroExam(s)=b.ymax;
+}
+static void gfs_vp_dist_rebalance(SimParameters*s){
+ if(!gfs_vp_dist_balance_on()||NID(s)<2)return;
+ const MPI_Comm comm=MPI_COMM(s);const int n=(int)VORO_NP(s),ranks=NID(s);
+ int have=gfs_vp_cost_n==n&&gfs_vp_cost!=NULL;MPI_Allreduce(MPI_IN_PLACE,&have,1,MPI_INT,MPI_MIN,comm);
+ if(!have){free(gfs_vp_cost);gfs_vp_cost=NULL;gfs_vp_cost_n=0;return;}
+ const double t0=MPI_Wtime();
+ int*cnt=malloc((size_t)ranks*sizeof(int)),*off=malloc((size_t)ranks*sizeof(int));if(!cnt||!off)MPI_Abort(comm,99);
+ MPI_Allgather(&n,1,MPI_INT,cnt,1,MPI_INT,comm);long tot=0;for(int r=0;r<ranks;r++){off[r]=(int)tot;tot+=cnt[r];}
+ double*xy=malloc((size_t)2*n*sizeof(double)+16),*XY=malloc((size_t)2*tot*sizeof(double)+16);long long*C=malloc((size_t)tot*sizeof(long long)+16);
+ int*cnt2=malloc((size_t)ranks*sizeof(int)),*off2=malloc((size_t)ranks*sizeof(int));
+ if(!xy||!XY||!C||!cnt2||!off2)MPI_Abort(comm,99);
+ const treevorostressrk4particletype*p=(const void*)VORORK4_TBP(s);
+ #pragma omp parallel for schedule(static) if(n>4096)
+ for(int i=0;i<n;i++){xy[2*i]=p[i].x;xy[2*i+1]=p[i].y;}
+ for(int r=0;r<ranks;r++){cnt2[r]=2*cnt[r];off2[r]=2*off[r];}
+ MPI_Allgatherv(xy,2*n,MPI_DOUBLE,XY,cnt2,off2,MPI_DOUBLE,comm);
+ MPI_Allgatherv(gfs_vp_cost,n,MPI_LONG_LONG,C,cnt,off,MPI_LONG_LONG,comm);
+ const SimBoxRange box=SIMBOX(s);double lo[2]={box.x.min,box.y.min},hi[2]={box.x.max,box.y.max};
+ const double h=sqrt((hi[0]-lo[0])*(hi[1]-lo[1])/(double)tot),minw=12*h;
+ const int nd=NDDINFO(s)>0?NDDINFO(s):1;DoDeInfo*dt=TVORORK4_DDINFO(s),*dv=VORORK4_DDINFO(s);
+ enum{NB=16384};long long*hist=malloc((size_t)NB*sizeof(long long));if(!hist)MPI_Abort(comm,99);
+ int done=1;double spread[2]={0,0};
+ for(int lv=0;lv<nd;lv++){
+  const int ns=dt[lv].nsubgroup,sg=dt[lv].subgroupid,dir=dt[lv].xyzchip=='x'?0:1;
+  if(ns<=1)continue;
+  if(!dt[lv].pivot){done=0;break;}
+  const size_t offp=dir==0?dt[lv].memoffset.xyz.x:dt[lv].memoffset.xyz.y;
+  memset(hist,0,(size_t)NB*sizeof(long long));
+  const double a=lo[dir],w=hi[dir]-lo[dir];
+  #pragma omp parallel
+  {long long*th=calloc(NB,sizeof(long long));
+   #pragma omp for schedule(static)
+   for(long k=0;k<tot;k++){const double x=XY[2*k],y=XY[2*k+1];
+    if(th&&x>=lo[0]&&x<hi[0]&&y>=lo[1]&&y<hi[1]){int b=(int)((XY[2*k+dir]-a)/w*NB);if(b<0)b=0;if(b>=NB)b=NB-1;th[b]+=C[k];}}
+   #pragma omp critical
+   {if(th)for(int b=0;b<NB;b++)hist[b]+=th[b];}
+   free(th);}
+  long long all=0;for(int b=0;b<NB;b++)all+=hist[b];
+  double piv[64];if(ns>65){done=0;break;}
+  long long cum=0;int b=0;
+  for(int k=1;k<ns;k++){const long long target=all/ns*k+(all%ns)*k/ns;
+   while(b<NB&&cum+hist[b]<target){cum+=hist[b];b++;}
+   double x=a+w*(double)(b+1)/NB;
+   const double prev=k>1?piv[k-2]:a;if(x<prev+minw)x=prev+minw;if(x>hi[dir]-(ns-k)*minw)x=hi[dir]-(ns-k)*minw;
+   piv[k-1]=x;}
+  for(int k=0;k<ns-1;k++){*(PosType*)(dt[lv].pivot+(size_t)k*dt[lv].n_size+offp)=(PosType)piv[k];
+   if(dv&&dv!=dt&&lv<NDDINFO(s)&&dv[lv].pivot&&dv[lv].pivot!=dt[lv].pivot)*(PosType*)(dv[lv].pivot+(size_t)k*dv[lv].n_size+offp)=(PosType)piv[k];}
+  if(sg>0)lo[dir]=piv[sg-1];if(sg<ns-1)hi[dir]=piv[sg];
+ }
+ MPI_Allreduce(MPI_IN_PLACE,&done,1,MPI_INT,MPI_MIN,comm);
+ if(done){gfs_vp_dist_boxes(dt,nd,SIMBOX(s));if(dv&&dv!=dt)gfs_vp_dist_boxes(dv,nd,SIMBOX(s));gfs_vp_dist_local_box(s);}
+ {long long mine=0;for(int i=0;i<n;i++)mine+=gfs_vp_cost[i];double m[2]={(double)mine,-(double)mine};MPI_Allreduce(MPI_IN_PLACE,m,2,MPI_DOUBLE,MPI_MAX,comm);spread[0]=m[0];spread[1]=-m[1];}
+ static long calls=0;calls++;
+ if(MYID(s)==0&&(calls<=3||calls%50==0||!done))fprintf(stderr,"[DIST_BALANCE] migration %ld: %s; work of the ranks since the last migration max %.0f min %.0f (ratio %.3f); %.4f s\n",
+  calls,done?"pivots set by work":"NO PIVOTS (static boxes kept)",spread[0],spread[1],spread[1]>0?spread[0]/spread[1]:0,MPI_Wtime()-t0);
+ free(hist);free(xy);free(XY);free(C);free(cnt);free(off);free(cnt2);free(off2);
+ memset(gfs_vp_cost,0,(size_t)n*sizeof(long long));
 }
 /* loc: states of the nq own particles followed by the npad halo copies; lid: their particle ids */
 static int gfs_vp_dist_block_build(GfsVpRegion*R,const GfsVarPressureConfig*c,int nq,int npad,const GfsVarPressureState*loc,
@@ -79,7 +230,7 @@ static int gfs_vp_dist_block_build(GfsVpRegion*R,const GfsVarPressureConfig*c,in
 /* HALO EXCHANGE PLAN of a block (2026-12-05). Every halo material slot (depth 1) takes the value of its particle from the
  * owner, the rank whose box (from the pivots, gfs_vp_dist_boxes) holds the wrapped position; the owner resolves the
  * requested ids once to its own slots (own slot = own local index). One exchange (gfs_vp_halo_sync_cb) then moves one
- * double per halo material slot with MPI_Alltoallv. Installed in the library with gfs_var_halo_sync for the sweeps of
+ * double per halo material slot (k-section routing, gfs_ks_alltoallv). Installed in the library with gfs_var_halo_sync for the sweeps of
  * the local closure. */
 extern void gfs_var_halo_sync(void(*)(void*,double*),void*);
 extern void gfs_var_halo_reduce(void(*)(void*,long double*,int),const unsigned char*);
@@ -102,7 +253,7 @@ static void gfs_vp_halo_sync_cb(void*ctx,double*v){
  GfsVpHaloPlan*P=ctx;const double t0=MPI_Wtime();
  if(gfs_vp_halo_status(P->comm,0)){gfs_var_halo_abort(1);P->seconds+=MPI_Wtime()-t0;return;}
  for(int k=0;k<P->nsend;k++)P->sbuf[k]=v[P->sidx[k]];
- MPI_Alltoallv(P->sbuf,P->scnt,P->sdsp,MPI_DOUBLE,P->rbuf,P->rcnt,P->rdsp,MPI_DOUBLE,P->comm);
+ gfs_ks_alltoallv(P->sbuf,P->scnt,P->sdsp,MPI_DOUBLE,P->rbuf,P->rcnt,P->rdsp,MPI_DOUBLE,P->comm);
  for(int k=0;k<P->nrecv;k++)v[P->ridx[k]]=P->rbuf[k];
  P->calls++;P->seconds+=MPI_Wtime()-t0;
 }
@@ -142,7 +293,7 @@ static long gfs_vp_halo_plan_build(GfsVpHaloPlan*P,MPI_Comm comm,const GfsVpRegi
  P->sbuf=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(double));P->rbuf=malloc((size_t)(P->nrecv>0?P->nrecv:1)*sizeof(double));
  GfsVpDistKey*ok=malloc((size_t)(nq>0?nq:1)*sizeof(*ok));
  if(!sid||!P->sidx||!P->sbuf||!P->rbuf||!ok)MPI_Abort(comm,99);
- MPI_Alltoallv(ids,P->rcnt,P->rdsp,MPI_LONG_LONG,sid,P->scnt,P->sdsp,MPI_LONG_LONG,comm);
+ gfs_ks_alltoallv(ids,P->rcnt,P->rdsp,MPI_LONG_LONG,sid,P->scnt,P->sdsp,MPI_LONG_LONG,comm);
  for(int i=0;i<nq;i++)ok[i]=(GfsVpDistKey){lid[i],i};qsort(ok,nq,sizeof(*ok),gfs_vp_dist_key_order);
  for(int k=0;k<P->nsend;k++){const GfsVpDistKey key={sid[k],0};const GfsVpDistKey*f=bsearch(&key,ok,nq,sizeof(*ok),gfs_vp_dist_id_only);
   if(f)P->sidx[k]=f->k;else{P->sidx[k]=0;bad++;}}
@@ -433,7 +584,7 @@ static void gfs_vp_dist_build(GfsVpDistBlock*B,const GfsVarPressureConfig*c,int 
   long long*sid=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(long long));B->fsidx=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(int));
   B->fsbuf=malloc((size_t)(B->fnsend>0?B->fnsend:1)*sizeof(GfsVarPressureState));B->frbuf=malloc((size_t)(B->fnrecv>0?B->fnrecv:1)*sizeof(GfsVarPressureState));
   if(!sid||!B->fsidx||!B->fsbuf||!B->frbuf)MPI_Abort(comm,99);
-  MPI_Alltoallv(ids,B->frcnt,B->frdsp,MPI_LONG_LONG,sid,B->fscnt,B->fsdsp,MPI_LONG_LONG,comm);
+  gfs_ks_alltoallv(ids,B->frcnt,B->frdsp,MPI_LONG_LONG,sid,B->fscnt,B->fsdsp,MPI_LONG_LONG,comm);
   GfsVpDistKey*own=malloc((size_t)(n>0?n:1)*sizeof(*own));if(!own)MPI_Abort(comm,99);
   for(int i=0;i<n;i++)own[i]=(GfsVpDistKey){B->lid[i],i};qsort(own,n,sizeof(*own),gfs_vp_dist_key_order);
   for(int k=0;k<B->fnsend;k++){const GfsVpDistKey key={sid[k],0};const GfsVpDistKey*f=bsearch(&key,own,n,sizeof(*own),gfs_vp_dist_id_only);
@@ -464,7 +615,7 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
  memset(a,0,sizeof(*a));a->dt=HUGE_VAL;
  /* current states: own particles and their images directly, the other copies from their owners */
  for(int k=0;k<B->fnsend;k++)B->fsbuf[k]=st[B->fsidx[k]];
- MPI_Alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
+ gfs_ks_alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
  const int nl=B->n+B->npad;
  for(int k=0;k<nl;k++)if(B->src[k]>=0)B->loc[k]=st[B->src[k]];
  for(int t=0;t<B->fnrecv;t++)B->loc[B->fridx[t]]=B->frbuf[t];
@@ -478,7 +629,7 @@ static int gfs_vp_dist_evaluate(GfsVarPressureWorkspace*w,GfsVarPressureState*st
   int*sc=malloc((size_t)ranks*4*sizeof(int));if(!sc)MPI_Abort(comm,99);
   for(int r=0;r<ranks;r++){sc[r]=B->fscnt[r]/ns;sc[ranks+r]=B->fsdsp[r]/ns;sc[2*ranks+r]=B->frcnt[r]/ns;sc[3*ranks+r]=B->frdsp[r]/ns;}
   for(int k=0;k<B->fnsend;k++)B->dsbuf[k]=B->dye_own[B->fsidx[k]];
-  MPI_Alltoallv(B->dsbuf,sc,sc+ranks,MPI_DOUBLE,B->drbuf,sc+2*ranks,sc+3*ranks,MPI_DOUBLE,comm);free(sc);
+  gfs_ks_alltoallv(B->dsbuf,sc,sc+ranks,MPI_DOUBLE,B->drbuf,sc+2*ranks,sc+3*ranks,MPI_DOUBLE,comm);free(sc);
   for(int k=0;k<nl;k++)if(B->src[k]>=0)B->dye[k]=B->dye_own[B->src[k]];
   for(int t=0;t<B->fnrecv;t++)B->dye[B->fridx[t]]=B->drbuf[t];
   gfs_vp_region_dye=B->dye;}
@@ -576,7 +727,7 @@ static void gfs_vp_dist_fetch_int(const GfsVpDistBlock*B,MPI_Comm comm,const int
  if(!sc||!sb||!rb)MPI_Abort(comm,99);
  for(int r=0;r<ranks;r++){sc[r]=B->fscnt[r]/ns;sc[ranks+r]=B->fsdsp[r]/ns;sc[2*ranks+r]=B->frcnt[r]/ns;sc[3*ranks+r]=B->frdsp[r]/ns;}
  for(int k=0;k<B->fnsend;k++)sb[k]=own[B->fsidx[k]];
- MPI_Alltoallv(sb,sc,sc+ranks,MPI_INT,rb,sc+2*ranks,sc+3*ranks,MPI_INT,comm);
+ gfs_ks_alltoallv(sb,sc,sc+ranks,MPI_INT,rb,sc+2*ranks,sc+3*ranks,MPI_INT,comm);
  for(int e=0;e<n;e++)ent[e]=own[e];
  for(int e=n;e<nl;e++)ent[e]=B->src[e]>=0?own[B->src[e]]:0;
  for(int t=0;t<B->fnrecv;t++)ent[B->fridx[t]]=rb[t];
@@ -708,7 +859,7 @@ static long gfs_vp_dist_patch_plan(GfsVpHaloPlan*P,MPI_Comm comm,const GfsVpRegi
  long long*sid=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(long long));P->sidx=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(int));
  P->sbuf=malloc((size_t)(P->nsend>0?P->nsend:1)*sizeof(double));P->rbuf=malloc((size_t)(P->nrecv>0?P->nrecv:1)*sizeof(double));
  if(!sid||!P->sidx||!P->sbuf||!P->rbuf)MPI_Abort(comm,99);
- MPI_Alltoallv(ids,P->rcnt,P->rdsp,MPI_LONG_LONG,sid,P->scnt,P->sdsp,MPI_LONG_LONG,comm);
+ gfs_ks_alltoallv(ids,P->rcnt,P->rdsp,MPI_LONG_LONG,sid,P->scnt,P->sdsp,MPI_LONG_LONG,comm);
  for(int k=0;k<P->nsend;k++){const GfsVpDistKey key={sid[k],0};const GfsVpDistKey*f=bsearch(&key,B->okey,n,sizeof(*B->okey),gfs_vp_dist_id_only);
   const int s=f?R->slot[f->k]:-1;
   if(s>=0&&s<R->nr)P->sidx[k]=s;else{P->sidx[k]=0;bad++;}}
@@ -723,7 +874,7 @@ static int gfs_vp_dist_patch_evaluate(GfsVpRegion*R,GfsVpDistPatch*Q,const GfsVa
  int rank=0;MPI_Comm_rank(comm,&rank);
  const double t0=MPI_Wtime();
  for(int k=0;k<B->fnsend;k++)B->fsbuf[k]=st[B->fsidx[k]];
- MPI_Alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
+ gfs_ks_alltoallv(B->fsbuf,B->fscnt,B->fsdsp,MPI_BYTE,B->frbuf,B->frcnt,B->frdsp,MPI_BYTE,comm);
  for(int k=0;k<nl;k++)if(B->src[k]>=0)B->loc[k]=st[B->src[k]];
  for(int t=0;t<B->fnrecv;t++)B->loc[B->fridx[t]]=B->frbuf[t];
  for(int k=0;k<nl;k++){GfsVarPressureState*q=B->loc+k;

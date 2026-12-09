@@ -120,6 +120,10 @@ def main():
     env.pop('I_MPI_PMI_LIBRARY', None)
     env.update(I_MPI_PIN='0', I_MPI_FABRICS='shm', KMP_AFFINITY='disabled', KMP_BLOCKTIME='0',
                MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
+    # 2026-12-09: shm alone cannot reach another node (ranks on 2 nodes died at start-up with SIGFPE); several nodes
+    # of a Slurm allocation use the default fabric (shm within a node, ofi between nodes)
+    if a.ranks > 1 and int(os.environ.get('SLURM_NNODES', '1')) > 1:
+        env.pop('I_MPI_FABRICS', None)
     env.update({k: str(v) for k, v in archived.items() if k != 'LD_LIBRARY_PATH'})
     lib = a.lib.resolve(strict=True)
     env.update(OMP_NUM_THREADS=str(threads), OMP_PROC_BIND=a.bind, OMP_STACKSIZE='128M',
