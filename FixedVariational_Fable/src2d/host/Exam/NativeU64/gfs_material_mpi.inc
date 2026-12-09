@@ -161,12 +161,14 @@ static double gfs_material_ssprk2_mpi(SimParameters*s,
   const double h=gfs_material_ssprk2_native(s,padding,neighbors,cells,linked,post);
   double hb[2]={h,-h};MPI_Allreduce(MPI_IN_PLACE,hb,2,MPI_DOUBLE,MPI_MIN,MPI_COMM(s));if(hb[0]!=-hb[1])MPI_Abort(MPI_COMM(s),99);
   if(gfs_vp_dist_keep_step(s))return h;      /* v228: the block of the ranks is kept, the particles stay where they are */
+  gfs_vp_dist_dye_before(s);      /* v268: the dye records of the own particles, with their positions */
   gfs_vp_dist_rebalance(s);      /* v262: GFS_VAR_DIST_BALANCE=1, pivots by work */
   /* v264 (2026-12-09, user: k-section): K-SECTION DECOMPOSITION. At a migration mpirks() of the original code sets
    * the pivots of the recursive multi-section from the particles (kth-pivot, equal counts) and migrates the particles
    * to their owners; the boxes of the levels then follow from the new pivots (gfs_vp_dist_boxes: mpirks does not set
-   * them, found 2026-12-05). GFS_VAR_DIST_KSPLIT=0 keeps the static slabs (migration only). */
-  {static int ks=-1;if(ks<0){const char*e=getenv("GFS_VAR_DIST_KSPLIT");ks=!(e&&!strcmp(e,"0"));}
+   * them, found 2026-12-05). v267 (user, 2026-12-09: large runs need the k-section decomposition and communication;
+   * their effect shows at 100+ ranks and large data): fixed, the static-slab fallback GFS_VAR_DIST_KSPLIT=0 is removed. */
+  {const int ks=1;
    ptrdiff_t minimum=VORO_NP(s);MPI_Allreduce(MPI_IN_PLACE,&minimum,1,MPI_PTRDIFF_T,MPI_MIN,MPI_COMM(s));
    if(ks&&!gfs_vp_dist_balance_on()&&minimum>0){
     const double t0=MPI_Wtime();
@@ -176,12 +178,14 @@ static double gfs_material_ssprk2_mpi(SimParameters*s,
     gfs_vp_dist_boxes(TVORORK4_DDINFO(s),nd,SIMBOX(s));
     if(VORORK4_DDINFO(s)!=TVORORK4_DDINFO(s))gfs_vp_dist_boxes(VORORK4_DDINFO(s),nd,SIMBOX(s));
     gfs_vp_dist_local_box(s);      /* v265: the host's local box (Xmin..Ymax_HydroExam) follows the new pivots */
+    gfs_vp_dist_dye_after(s);      /* v268: the records follow their particles */
     static long calls=0;calls++;
     if(MYID(s)==0&&(calls<=3||calls%50==0)){long long np=VORO_NP(s),mx=np,mn=np;MPI_Allreduce(MPI_IN_PLACE,&mx,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM(s));MPI_Allreduce(MPI_IN_PLACE,&mn,1,MPI_LONG_LONG,MPI_MIN,MPI_COMM(s));
      fprintf(stderr,"[KSECTION_SPLIT] migration %ld: mpirks pivots, own particles max %lld min %lld, %.4f s\n",calls,mx,mn,MPI_Wtime()-t0);}
     else if(calls<=3||calls%50==0){long long np=VORO_NP(s),mx=np,mn=np;MPI_Allreduce(MPI_IN_PLACE,&mx,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM(s));MPI_Allreduce(MPI_IN_PLACE,&mn,1,MPI_LONG_LONG,MPI_MIN,MPI_COMM(s));}
     return h;}}
   migrateTreeVorork4Particles(s);
+  gfs_vp_dist_dye_after(s);
   return h;
  }
  /* GFS_VAR_PPADDING_PROBE=<w> (DIAGNOSTIC, 2026-12-05, distributed design): time of the k-section halo exchange

@@ -28,33 +28,26 @@ static void gfs_ks_push(GfsKsSet*S,GfsKsHdr h,const char*data,MPI_Comm comm){
  if(S->nd+h.nb>S->capd){long long c=S->capd?2*S->capd:4096;while(c<S->nd+h.nb)c*=2;S->d=realloc(S->d,(size_t)c);if(!S->d)MPI_Abort(comm,99);S->capd=c;}
  S->h[S->nh++]=h;if(h.nb)memcpy(S->d+S->nd,data,(size_t)h.nb);S->nd+=h.nb;
 }
-static int gfs_ks_alltoallv(const void*sb,const int*scnt,const int*sdsp,MPI_Datatype st,void*rb,const int*rcnt,const int*rdsp,MPI_Datatype rt,MPI_Comm comm){
- SimParameters*s=gfs_vp_dist_sim;
- int same=MPI_UNEQUAL;if(s)MPI_Comm_compare(comm,MPI_COMM(s),&same);
- if(!s||(same!=MPI_IDENT&&same!=MPI_CONGRUENT)||NDDINFO(s)<1){fprintf(stderr,"[KSECTION] exchange outside the run's multi-section\n");MPI_Abort(comm,99);}
+/* the routing core: every held segment of H travels along the hierarchy; on return every segment of H is addressed
+ * to this rank */
+static void gfs_ks_route(SimParameters*s,GfsKsSet*H,MPI_Comm comm){
  int me=0,ranks=1;MPI_Comm_rank(comm,&me);MPI_Comm_size(comm,&ranks);
  const int nd=NDDINFO(s);const DoDeInfo*dd=TVORORK4_DDINFO(s);
- /* subgroup of every rank at every level (static for the run; checked against the rank count) */
  static int*sub=NULL;static int sub_r=0,sub_nd=0;
  if(!sub||sub_r!=ranks||sub_nd!=nd){free(sub);sub=malloc((size_t)ranks*nd*sizeof(int));int*mine=malloc((size_t)nd*sizeof(int));
   if(!sub||!mine)MPI_Abort(comm,99);for(int l=0;l<nd;l++)mine[l]=dd[l].subgroupid;
   MPI_Allgather(mine,nd,MPI_INT,sub,nd,MPI_INT,comm);free(mine);sub_r=ranks;sub_nd=nd;}
- int ts=0,tr=0;MPI_Type_size(st,&ts);MPI_Type_size(rt,&tr);
- GfsKsSet H={0},K={0};
- for(int r=0;r<ranks;r++){const long long nb=(long long)scnt[r]*ts;
-  if(r==me){if(nb!=(long long)rcnt[me]*tr)MPI_Abort(comm,99);if(nb)memcpy((char*)rb+(size_t)rdsp[me]*tr,(const char*)sb+(size_t)sdsp[me]*ts,(size_t)nb);}
-  else if(nb>0)gfs_ks_push(&H,(GfsKsHdr){r,me,nb},(const char*)sb+(size_t)sdsp[r]*ts,comm);}
+ GfsKsSet K={0};
  for(int l=0;l<nd;l++){
   const int ns=dd[l].nsubgroup,sz=dd[l].subgroupsize,sg=dd[l].subgroupid,lid=dd[l].myid,ln=dd[l].nid;const MPI_Comm lc=dd[l].com;
   if(ns<=1)continue;
   for(int ig=1;ig<ns;ig++){
    const int dest=(lid+sz*ig+ln)%ln,src=(lid-sz*ig+ln)%ln,tg=(sg+ig)%ns;
-   /* split the held segments: to the partner (destination in subgroup tg of this level) or kept */
    K.nh=0;K.nd=0;long ns_=0;long long nbs=0;
-   for(long q=0;q<H.nh;q++)if(sub[(size_t)H.h[q].dst*nd+l]==tg){ns_++;nbs+=H.h[q].nb;}
+   for(long q=0;q<H->nh;q++)if(sub[(size_t)H->h[q].dst*nd+l]==tg){ns_++;nbs+=H->h[q].nb;}
    char*out=malloc((size_t)(ns_*sizeof(GfsKsHdr)+nbs)+8);if(!out)MPI_Abort(comm,99);
    {char*ph=out,*pd=out+ns_*sizeof(GfsKsHdr);long long off=0;
-    for(long q=0;q<H.nh;q++){const GfsKsHdr h=H.h[q];const char*d=H.d+off;off+=h.nb;
+    for(long q=0;q<H->nh;q++){const GfsKsHdr h=H->h[q];const char*d=H->d+off;off+=h.nb;
      if(sub[(size_t)h.dst*nd+l]==tg){memcpy(ph,&h,sizeof h);ph+=sizeof h;memcpy(pd,d,(size_t)h.nb);pd+=h.nb;}
      else gfs_ks_push(&K,h,d,comm);}}
    long long sizes[2]={ns_,nbs},rsz[2]={0,0};MPI_Status stt;
@@ -64,17 +57,49 @@ static int gfs_ks_alltoallv(const void*sb,const int*scnt,const int*sdsp,MPI_Data
    char*in=malloc((size_t)ib+8);if(!in)MPI_Abort(comm,99);
    MPI_Sendrecv(out,(int)ob,MPI_BYTE,dest,72,in,(int)ib,MPI_BYTE,src,72,lc,&stt);
    free(out);
-   {GfsKsSet T=H;H=K;K=T;}      /* kept segments become the held set; the received ones are appended */
-   {const char*ph=in,*pd=in+rsz[0]*sizeof(GfsKsHdr);for(long q=0;q<rsz[0];q++){GfsKsHdr h;memcpy(&h,ph,sizeof h);ph+=sizeof h;gfs_ks_push(&H,h,pd,comm);pd+=h.nb;}}
+   {GfsKsSet T=*H;*H=K;K=T;}      /* kept segments become the held set; the received ones are appended */
+   {const char*ph=in,*pd=in+rsz[0]*sizeof(GfsKsHdr);for(long q=0;q<rsz[0];q++){GfsKsHdr h;memcpy(&h,ph,sizeof h);ph+=sizeof h;gfs_ks_push(H,h,pd,comm);pd+=h.nb;}}
    free(in);
   }
  }
+ free(K.h);free(K.d);
+ for(long q=0;q<H->nh;q++)if(H->h[q].dst!=me){fprintf(stderr,"[KSECTION] rank %d: segment %d -> %d not delivered\n",me,H->h[q].src,H->h[q].dst);MPI_Abort(comm,99);}
+}
+static void gfs_ks_check_comm(SimParameters*s,MPI_Comm comm){
+ int same=MPI_UNEQUAL;if(s)MPI_Comm_compare(comm,MPI_COMM(s),&same);
+ if(!s||(same!=MPI_IDENT&&same!=MPI_CONGRUENT)||NDDINFO(s)<1){fprintf(stderr,"[KSECTION] exchange outside the run's multi-section\n");MPI_Abort(comm,99);}
+}
+static int gfs_ks_alltoallv(const void*sb,const int*scnt,const int*sdsp,MPI_Datatype st,void*rb,const int*rcnt,const int*rdsp,MPI_Datatype rt,MPI_Comm comm){
+ SimParameters*s=gfs_vp_dist_sim;gfs_ks_check_comm(s,comm);
+ int me=0,ranks=1;MPI_Comm_rank(comm,&me);MPI_Comm_size(comm,&ranks);
+ int ts=0,tr=0;MPI_Type_size(st,&ts);MPI_Type_size(rt,&tr);
+ GfsKsSet H={0};
+ for(int r=0;r<ranks;r++){const long long nb=(long long)scnt[r]*ts;
+  if(r==me){if(nb!=(long long)rcnt[me]*tr)MPI_Abort(comm,99);if(nb)memcpy((char*)rb+(size_t)rdsp[me]*tr,(const char*)sb+(size_t)sdsp[me]*ts,(size_t)nb);}
+  else if(nb>0)gfs_ks_push(&H,(GfsKsHdr){r,me,nb},(const char*)sb+(size_t)sdsp[r]*ts,comm);}
+ gfs_ks_route(s,&H,comm);
  {long long off=0;
   for(long q=0;q<H.nh;q++){const GfsKsHdr h=H.h[q];
-   if(h.dst!=me||h.src<0||h.src>=ranks||h.nb!=(long long)rcnt[h.src]*tr){fprintf(stderr,"[KSECTION] rank %d: segment %d -> %d (%lld bytes) not delivered\n",me,h.src,h.dst,h.nb);MPI_Abort(comm,99);}
+   if(h.src<0||h.src>=ranks||h.nb!=(long long)rcnt[h.src]*tr){fprintf(stderr,"[KSECTION] rank %d: segment %d -> %d (%lld bytes) does not match the receive count\n",me,h.src,h.dst,h.nb);MPI_Abort(comm,99);}
    memcpy((char*)rb+(size_t)rdsp[h.src]*tr,H.d+off,(size_t)h.nb);off+=h.nb;}}
- free(H.h);free(H.d);free(K.h);free(K.d);
+ free(H.h);free(H.d);
  return MPI_SUCCESS;
+}
+/* records of unknown receive counts (dye records at a migration): one segment per destination, the received payloads
+ * are concatenated in the order of their source rank; *out (malloc) and *outbytes */
+static void gfs_ks_send_dynamic(SimParameters*s,MPI_Comm comm,const char*sb,const long long*sbytes,const long long*soff,char**out,long long*outbytes){
+ gfs_ks_check_comm(s,comm);
+ int me=0,ranks=1;MPI_Comm_rank(comm,&me);MPI_Comm_size(comm,&ranks);
+ GfsKsSet H={0};
+ for(int r=0;r<ranks;r++)if(sbytes[r]>0)gfs_ks_push(&H,(GfsKsHdr){r,me,sbytes[r]},sb+soff[r],comm);
+ gfs_ks_route(s,&H,comm);
+ /* order by source: index of the segments sorted by src (stable) */
+ long*ix=malloc((size_t)(H.nh>0?H.nh:1)*sizeof(long));long long*at=malloc((size_t)(H.nh>0?H.nh:1)*sizeof(long long));if(!ix||!at)MPI_Abort(comm,99);
+ {long long off=0;for(long q=0;q<H.nh;q++){ix[q]=q;at[q]=off;off+=H.h[q].nb;}}
+ for(long a=1;a<H.nh;a++){long v=ix[a],b=a-1;while(b>=0&&H.h[ix[b]].src>H.h[v].src){ix[b+1]=ix[b];b--;}ix[b+1]=v;}
+ *outbytes=H.nd;*out=malloc((size_t)H.nd+8);if(!*out)MPI_Abort(comm,99);
+ {long long o=0;for(long a=0;a<H.nh;a++){const long q=ix[a];memcpy(*out+o,H.d+at[q],(size_t)H.h[q].nb);o+=H.h[q].nb;}}
+ free(ix);free(at);free(H.h);free(H.d);
 }
 typedef struct{long long id;int k;}GfsVpDistKey;
 static int gfs_vp_dist_key_order(const void*a,const void*b){
@@ -133,6 +158,70 @@ static void gfs_vp_cost_add(int n,const int*lev){
 static void gfs_vp_dist_local_box(SimParameters*s){
  const int nd=NDDINFO(s)>0?NDDINFO(s):1;const BoxMinMax b=TVORORK4_DDINFO(s)[nd-1].lgroup.xyz;
  Xmin_HydroExam(s)=b.xmin;Xmax_HydroExam(s)=b.xmax;Ymin_HydroExam(s)=b.ymin;Ymax_HydroExam(s)=b.ymax;
+}
+/* DYE RECORDS FOLLOW THEIR PARTICLES (v268, 2026-12-09, user: "염료 표 수정하시오"). In the distributed runner the dye
+ * table of a rank holds the records of its own particles only (gfs_material_dye_set_local, rank-local runtime
+ * gfs_material_dye_runtime_local.c). At a migration the records of the particles that leave are sent to the owner of
+ * their position (the box of the last level that holds it) along the k-section hierarchy (gfs_ks_send_dynamic); the
+ * table becomes the kept records plus the received ones and must equal the new own particles. Before v268 every rank
+ * held the records of all particles (MPI_Allgatherv at the start and of the dye rates at every step). */
+extern void gfs_material_dye_set_local(int);extern int gfs_material_dye_count(void);
+extern const GfsMaterialDyeRecord*gfs_material_dye_records(void);extern int gfs_material_dye_replace(int,const GfsMaterialDyeRecord*);
+extern int gfs_material_dye_holds(int,const int64_t*);
+extern void gfs_material_dye_sums(long double*,long double*,double*,double*,double*);
+typedef struct{GfsMaterialDyeRecord r;double x,y;}GfsVpDyeSnap;
+static GfsVpDyeSnap*gfs_vp_dye_snap=NULL;static int gfs_vp_dye_nsnap=-1;
+static int gfs_vp_dye_snap_order(const void*a,const void*b){int64_t i=((const GfsVpDyeSnap*)a)->r.id,j=((const GfsVpDyeSnap*)b)->r.id;return(i>j)-(i<j);}
+static int gfs_vp_dye_id_order(const void*a,const void*b){int64_t i=*(const int64_t*)a,j=*(const int64_t*)b;return(i>j)-(i<j);}
+static void gfs_vp_dist_dye_before(SimParameters*s){
+ gfs_vp_dye_nsnap=-1;
+ int on=gfs_material_diff_enabled()&&gfs_material_dye_count()>0;MPI_Allreduce(MPI_IN_PLACE,&on,1,MPI_INT,MPI_MAX,MPI_COMM(s));
+ if(!on)return;
+ const int n=(int)VORO_NP(s);const treevorostressrk4particletype*p=(const void*)VORORK4_TBP(s);
+ GfsVpDyeSnap*q=malloc((size_t)(n>0?n:1)*sizeof(*q));int64_t*ids=malloc((size_t)(n>0?n:1)*sizeof(int64_t));if(!q||!ids)MPI_Abort(MPI_COMM(s),99);
+ #pragma omp parallel for schedule(static) if(n>4096)
+ for(int i=0;i<n;i++){q[i].r.id=(int64_t)PINDX(p+i);q[i].x=p[i].x;q[i].y=p[i].y;ids[i]=q[i].r.id;}
+ if(!gfs_material_dye_holds(n,ids)){fprintf(stderr,"[DIST_DYE] rank %d: the dye table does not hold the own particles before the migration\n",MYID(s));MPI_Abort(MPI_COMM(s),99);}
+ free(ids);
+ qsort(q,n,sizeof(*q),gfs_vp_dye_snap_order);
+ const GfsMaterialDyeRecord*r=gfs_material_dye_records();
+ for(int i=0;i<n;i++)q[i].r=r[i];      /* both sorted by id, the same ids */
+ free(gfs_vp_dye_snap);gfs_vp_dye_snap=q;gfs_vp_dye_nsnap=n;
+}
+static void gfs_vp_dist_dye_after(SimParameters*s){
+ if(gfs_vp_dye_nsnap<0)return;
+ const MPI_Comm comm=MPI_COMM(s);int me=0,ranks=1;MPI_Comm_rank(comm,&me);MPI_Comm_size(comm,&ranks);
+ const int n=(int)VORO_NP(s),m=gfs_vp_dye_nsnap;const treevorostressrk4particletype*p=(const void*)VORORK4_TBP(s);
+ int64_t*ids=malloc((size_t)(n>0?n:1)*sizeof(int64_t));if(!ids)MPI_Abort(comm,99);
+ for(int i=0;i<n;i++)ids[i]=(int64_t)PINDX(p+i);
+ qsort(ids,n,sizeof(int64_t),gfs_vp_dye_id_order);
+ /* boxes of all ranks (4 doubles each) */
+ const int nd=NDDINFO(s)>0?NDDINFO(s):1;const BoxMinMax bx=TVORORK4_DDINFO(s)[nd-1].lgroup.xyz;
+ double mine[4]={bx.xmin,bx.ymin,bx.xmax,bx.ymax},*boxes=malloc((size_t)4*ranks*sizeof(double));if(!boxes)MPI_Abort(comm,99);
+ MPI_Allgather(mine,4,MPI_DOUBLE,boxes,4,MPI_DOUBLE,comm);
+ int*dest=malloc((size_t)(m>0?m:1)*sizeof(int));long long*sb=calloc((size_t)ranks,sizeof(long long)),*so=calloc((size_t)ranks+1,sizeof(long long));
+ if(!dest||!sb||!so)MPI_Abort(comm,99);
+ int kept=0,bad=0;
+ for(int k=0;k<m;k++){
+  const GfsVpDyeSnap*q=gfs_vp_dye_snap+k;
+  if(bsearch(&q->r.id,ids,n,sizeof(int64_t),gfs_vp_dye_id_order)){dest[k]=me;kept++;continue;}
+  int o=-1;for(int r=0;r<ranks&&o<0;r++){const double*b=boxes+4*r;if(q->x>=b[0]&&q->x<b[2]&&q->y>=b[1]&&q->y<b[3])o=r;}
+  if(o<0||o==me){bad=1;o=me;}dest[k]=o;if(o!=me)sb[o]+=(long long)sizeof(GfsMaterialDyeRecord);
+ }
+ if(bad){fprintf(stderr,"[DIST_DYE] rank %d: a departing particle has no new owner\n",me);MPI_Abort(comm,99);}
+ for(int r=0;r<ranks;r++)so[r+1]=so[r]+sb[r];
+ char*buf=malloc((size_t)so[ranks]+8);long long*fill=calloc((size_t)ranks,sizeof(long long));if(!buf||!fill)MPI_Abort(comm,99);
+ for(int k=0;k<m;k++){const int o=dest[k];if(o==me)continue;memcpy(buf+so[o]+fill[o],&gfs_vp_dye_snap[k].r,sizeof(GfsMaterialDyeRecord));fill[o]+=sizeof(GfsMaterialDyeRecord);}
+ char*in=NULL;long long inb=0;gfs_ks_send_dynamic(s,comm,buf,sb,so,&in,&inb);
+ const int nin=(int)(inb/(long long)sizeof(GfsMaterialDyeRecord));
+ GfsMaterialDyeRecord*all=malloc((size_t)(kept+nin>0?kept+nin:1)*sizeof(*all));if(!all)MPI_Abort(comm,99);
+ {int j=0;for(int k=0;k<m;k++)if(dest[k]==me)all[j++]=gfs_vp_dye_snap[k].r;memcpy(all+j,in,(size_t)nin*sizeof(*all));}
+ if(kept+nin!=n||!gfs_material_dye_replace(n,all)||!gfs_material_dye_holds(n,ids)){
+  fprintf(stderr,"[DIST_DYE] rank %d: records after the migration %d (kept %d + received %d) for %d own particles\n",me,kept+nin,kept,nin,n);MPI_Abort(comm,99);}
+ static long calls=0;calls++;
+ if(me==0&&(calls<=3||calls%100==0))fprintf(stderr,"[DIST_DYE] migration %ld: rank 0 kept %d, sent %lld, received %d records\n",calls,kept,so[ranks]/(long long)sizeof(GfsMaterialDyeRecord),nin);
+ free(all);free(in);free(buf);free(fill);free(dest);free(sb);free(so);free(boxes);free(ids);
+ free(gfs_vp_dye_snap);gfs_vp_dye_snap=NULL;gfs_vp_dye_nsnap=-1;
 }
 static void gfs_vp_dist_rebalance(SimParameters*s){
  if(!gfs_vp_dist_balance_on()||NID(s)<2)return;

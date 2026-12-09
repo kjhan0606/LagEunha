@@ -78,6 +78,9 @@ echo "[build2d] operator -> $OUT/libpressure_variational.so"
 #   = orbit/build_boundary.py host recipe (VariationalCylinderFaceResponse_20261120_v1/build/commands.json[3:])
 #     + gresho admitted to the variational IC gate (already applied in host/Exam).
 for f in libexam.a libcyl.a libkh.a diffusion_runtime.o; do cp -f $BOUNDED/$f $OUT/$f; done
+# 2026-12-09 (v268): the dye runtime of this tree (same functions + rank-local mode for the distributed runner)
+# replaces the prebuilt diffusion_runtime.o
+( cd "$C" && mpiicx -g -O2 -fno-strict-aliasing -qopenmp -I$C/Exam -c $H/NativeU64/gfs_material_dye_runtime_local.c -o $OUT/diffusion_runtime.o ) > $OUT/compile_dye.log 2>&1 || { echo "[build2d] dye runtime FAILED"; cat $OUT/compile_dye.log; exit 1; }
 INC=(-I$C/Exam/NativeU64 -I$C/Exam -I$C -I$C/Voro -I$C/RkS -I$C/Cosmos -I$C/Timer -I$C/MpiAux
      -I$C/Colorize -I$C/OST -I$C/Exam/KH -I/home/kjhan/local/include)
 if [ "${BUILD_CYL:-0}" = 1 ]; then   # cylinder driver from this tree (default: the prebuilt libcyl.a, same source without GFS_VAR_MERGE)
